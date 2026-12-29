@@ -2417,6 +2417,98 @@ public final class IOSStorageManager: @unchecked Sendable {
         return sites.first(where: { matchesSiteKey(clean, site: $0) })
     }
 
+    /// Resolves the original playback `CmsSite` for a persisted `WatchHistoryItem` with strict precedence:
+    /// 1. Exact `subscriptionId` + (`key` / `rawKey` / `sourceKey`) + matching `sourceApi`.
+    /// 2. Exact `key` match (tie-broken by `subscriptionId` / `sourceApi`).
+    /// 3. Matching `subscriptionId` + equivalent site key, or matching `sourceApi` + `sourceKey`.
+    /// 4. Generic `resolveSite(matching:in:)`.
+    /// 5. Reconstructed playable `CmsSite` when `item.sourceApi` was persisted on an inactive sub-depot.
+    public func resolveHistorySite(
+        for item: WatchHistoryItem,
+        in sites: [CmsSite],
+        isPrivateFallback: Bool = false
+    ) -> CmsSite? {
+        let cleanSite = item.site.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSub = item.subscriptionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSrcKey = item.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApi = item.sourceApi.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedScoped = CmsSite.parseScopedKey(cleanSite)
+        let effectiveSub = !cleanSub.isEmpty ? cleanSub : (parsedScoped?.subscriptionId ?? "")
+
+        func matchesApi(_ site: CmsSite) -> Bool {
+            cleanApi.isEmpty || site.sourceApi == cleanApi || site.api == cleanApi
+        }
+
+        func matchesKey(_ site: CmsSite) -> Bool {
+            if !cleanSite.isEmpty && (site.key == cleanSite || matchesSiteKey(cleanSite, site: site)) {
+                return true
+            }
+            if !cleanSrcKey.isEmpty && (site.sourceKey == cleanSrcKey || site.rawKey == cleanSrcKey) {
+                return true
+            }
+            return false
+        }
+
+        if !effectiveSub.isEmpty {
+            if let exactScoped = sites.first(where: {
+                $0.subscriptionId == effectiveSub && matchesKey($0) && matchesApi($0)
+            }) {
+                return exactScoped
+            }
+            if let subKeyOnly = sites.first(where: {
+                $0.subscriptionId == effectiveSub && matchesKey($0)
+            }) {
+                return subKeyOnly
+            }
+        }
+
+        if !cleanApi.isEmpty {
+            if let apiAndKey = sites.first(where: { matchesApi($0) && matchesKey($0) }) {
+                return apiAndKey
+            }
+        }
+
+        if !cleanSite.isEmpty, let resolved = resolveSite(matching: cleanSite, in: sites) {
+            return resolved
+        }
+        if !cleanSrcKey.isEmpty, let resolved = resolveSite(matching: cleanSrcKey, in: sites) {
+            return resolved
+        }
+
+        if !cleanApi.isEmpty {
+            let lowerApi = cleanApi.lowercased()
+            let inferredType: Int
+            if lowerApi.hasPrefix("csp_")
+                || lowerApi.hasSuffix(".js")
+                || lowerApi.hasSuffix(".py")
+                || lowerApi.contains(".js?")
+                || lowerApi.contains(".py?")
+                || lowerApi.hasPrefix("marco-")
+            {
+                inferredType = 3
+            } else if lowerApi.contains("xml") {
+                inferredType = 0
+            } else {
+                inferredType = 1
+            }
+            let effectiveKey = !cleanSite.isEmpty ? cleanSite : (!cleanSrcKey.isEmpty ? cleanSrcKey : "history_resume")
+            let raw = !cleanSrcKey.isEmpty ? cleanSrcKey : (parsedScoped?.rawKey ?? effectiveKey)
+            return CmsSite(
+                key: effectiveKey,
+                rawKey: raw,
+                originalKey: cleanSrcKey.isEmpty ? nil : cleanSrcKey,
+                originalApi: cleanApi,
+                name: raw,
+                type: inferredType,
+                api: cleanApi,
+                ext: item.sourceExt,
+                isPrivate: isPrivateFallback,
+                subscriptionId: effectiveSub
+            )
+        }
+        return nil
+    }
+
     private static let jsonHexDigits: [Character] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
     ]
@@ -3032,7 +3124,12 @@ public final class IOSStorageManager: @unchecked Sendable {
         writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
     }
 
-    public func removeWatchHistory(site: String, id: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+    public func removeWatchHistory(
+        site: String,
+        id: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        pruneViewingJournal: Bool = true
+    ) {
         let isPrivActive = isPrivateSpaceActive
         lock.lock()
         defer { lock.unlock() }
@@ -3059,10 +3156,18 @@ public final class IOSStorageManager: @unchecked Sendable {
 
         let existingTs = historyCache.first(where: { $0.key == targetKey })?.updated ?? 0
         historyCache.removeAll { $0.key == targetKey }
-        pruneViewingJournalLocked()
+        if pruneViewingJournal {
+            pruneViewingJournalLocked()
+        }
         recordTombstoneLocked(key: "hist:\(targetKey)", timestampMs: max(nowMs, existingTs + 1))
         mutationVersionCounter &+= 1
         writeCodableAtomically(historyCache, to: file("history.json"))
+    }
+
+    public func pruneViewingJournal() {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneViewingJournalLocked()
     }
 
     public func clearWatchHistory(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
@@ -3092,6 +3197,100 @@ public final class IOSStorageManager: @unchecked Sendable {
         writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
     }
 
+    public func isFavoriteConfirmedPublic(_ item: FavoriteItem, config: CmsConfig) -> Bool {
+        lock.lock()
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+        lock.unlock()
+        return isFavoriteConfirmedPublic(
+            item,
+            config: config,
+            knownPrivSubs: knownPrivSubs,
+            knownPrivSites: knownPrivSites
+        )
+    }
+
+    private func isFavoriteConfirmedPublic(
+        _ item: FavoriteItem,
+        config: CmsConfig,
+        knownPrivSubs: Set<String>,
+        knownPrivSites: Set<String>
+    ) -> Bool {
+        let syntheticHist = WatchHistoryItem(site: item.site, id: item.id, title: item.title)
+        return isHistoryConfirmedPublic(
+            syntheticHist,
+            config: config,
+            knownPrivSubs: knownPrivSubs,
+            knownPrivSites: knownPrivSites
+        )
+    }
+
+    public func visiblePublicFavorites(for config: CmsConfig) -> [FavoriteItem] {
+        lock.lock()
+        let raw = favoritesCache
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+        lock.unlock()
+        var seen = Set<String>()
+        return raw.filter { item in
+            guard isFavoriteConfirmedPublic(
+                item,
+                config: config,
+                knownPrivSubs: knownPrivSubs,
+                knownPrivSites: knownPrivSites
+            ) else { return false }
+            return seen.insert(item.key).inserted
+        }
+    }
+
+    /// Persists a user-reordered public favorites list with strictly decreasing monotonic `updated` and
+    /// `"add:<key>"` tombstone timestamps so WebDAV sync preserves the exact dragged order across devices,
+    /// while fail-closed preserving any unconfirmed/hidden entries untouched.
+    public func reorderPublicFavorites(
+        _ reordered: [FavoriteItem],
+        config: CmsConfig,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+
+        var seen = Set<String>()
+        let deduped = reordered.filter { seen.insert($0.key).inserted }
+        guard !deduped.isEmpty else { return }
+
+        let maxFavTs = favoritesCache.map(\.updated).max() ?? 0
+        let maxAddTs = deduped.compactMap { tombstonesCache["add:\($0.key)"] }.max() ?? 0
+        let topTs = max(nowMs, max(maxFavTs, maxAddTs) + Int64(deduped.count))
+
+        var stamped: [FavoriteItem] = []
+        stamped.reserveCapacity(deduped.count)
+        for (idx, var fav) in deduped.enumerated() {
+            let ts = topTs - Int64(idx)
+            fav.updated = ts
+            tombstonesCache["add:\(fav.key)"] = ts
+            tombstonesCache.removeValue(forKey: "fav:\(fav.key)")
+            stamped.append(fav)
+        }
+
+        let hiddenFavs = favoritesCache.filter { item in
+            guard !seen.contains(item.key) else { return false }
+            return !isFavoriteConfirmedPublic(
+                item,
+                config: config,
+                knownPrivSubs: knownPrivSubs,
+                knownPrivSites: knownPrivSites
+            )
+        }
+
+        favoritesCache = Array((stamped + hiddenFavs).prefix(CmsParser.maxFavoriteEntries))
+        boundTombstonesLocked()
+        mutationVersionCounter &+= 1
+        writeCodableAtomically(favoritesCache, to: file("favorites.json"))
+        writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
+    }
+
     public func favorites() -> [FavoriteItem] {
         lock.lock()
         defer { lock.unlock() }
@@ -3109,13 +3308,16 @@ public final class IOSStorageManager: @unchecked Sendable {
     public func privateFavorites() -> [FavoriteItem] {
         lock.lock()
         defer { lock.unlock() }
-        return privateFavoritesCache
+        var seen = Set<String>()
+        return privateFavoritesCache.filter { seen.insert($0.key).inserted }
     }
 
     public func savePrivateFavorites(_ items: [FavoriteItem]) {
         lock.lock()
         defer { lock.unlock() }
-        privateFavoritesCache = Array(items.prefix(CmsParser.maxFavoriteEntries))
+        var seen = Set<String>()
+        let deduped = items.filter { seen.insert($0.key).inserted }
+        privateFavoritesCache = Array(deduped.prefix(CmsParser.maxFavoriteEntries))
         writeCodableAtomically(privateFavoritesCache, to: file("private_favorites.json"))
     }
 
@@ -4885,6 +5087,35 @@ public final class IOSStorageManager: @unchecked Sendable {
         persistPrivacyMetaLocked()
     }
 
+    private func mountedMediaOrderFile(isPrivate: Bool) -> URL {
+        file(isPrivate ? "private_mounted_media_order.json" : "mounted_media_order.json")
+    }
+
+    private func pruneMountedMediaOrderLocked(removing stableId: String) {
+        for isPriv in [false, true] {
+            let url = mountedMediaOrderFile(isPrivate: isPriv)
+            guard let existing = readCodable(from: url) as [String]?, existing.contains(stableId) else {
+                continue
+            }
+            let filtered = existing.filter { $0 != stableId }
+            writeCodableAtomically(filtered, to: url)
+        }
+    }
+
+    public func mountedMediaLibraryOrder(isPrivate: Bool) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return readCodable(from: mountedMediaOrderFile(isPrivate: isPrivate)) ?? []
+    }
+
+    public func saveMountedMediaLibraryOrder(_ ids: [String], isPrivate: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        var seen = Set<String>()
+        let deduped = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        writeCodableAtomically(deduped, to: mountedMediaOrderFile(isPrivate: isPrivate))
+    }
+
     public func deleteEmbyAccount(key: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -4892,6 +5123,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         guard !cleanKey.isEmpty else { return }
         embyAccountsCache.removeAll { $0.key == cleanKey }
         try? deleteCachedKeychain(forAccount: "emby_token_\(cleanKey)")
+        pruneMountedMediaOrderLocked(removing: "emby:\(cleanKey)")
         syncMetadataTrackersLocked()
         bumpConfigVersionLocked()
         writeCodableAtomically(embyAccountsCache, to: file("emby_accounts.json"))
@@ -4953,6 +5185,7 @@ public final class IOSStorageManager: @unchecked Sendable {
                 try? deleteCachedKeychain(forAccount: Self.alistPasswordKeychainAccount(forAccountId: acc.key))
             }
         }
+        pruneMountedMediaOrderLocked(removing: "media:\(kind.rawValue):\(cleanKey)")
         syncMetadataTrackersLocked()
         bumpConfigVersionLocked()
         writeCodableAtomically(mediaLibraryAccountsCache, to: file("media_library_accounts.json"))

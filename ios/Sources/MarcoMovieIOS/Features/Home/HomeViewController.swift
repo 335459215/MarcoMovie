@@ -12568,9 +12568,7 @@ public final class HomeViewController: UIViewController,
     }
 
     private func resumeHistory(_ item: WatchHistoryItem, autoResume: Bool, sourceView: UIView? = nil) {
-        let site = store.storage.resolveSite(matching: item.site, in: store.visibleAvailableSites())
-            ?? store.activeSite
-            ?? AppStateStore.makeSyntheticPlaybackSite(key: item.site, name: "续播片源")
+        let site = store.resolveSiteForWatchHistory(item)
         var video = CmsVideo(id: item.id, title: item.title, poster: item.poster)
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode,

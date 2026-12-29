@@ -583,7 +583,24 @@ public final class AppStateStore {
         let loggedDriveKeys = Set(storage.loggedInNetdiskDrives().map { $0.lowercased() })
         let loggedNetdisks = NetdiskProvider.defaultOrder.filter { loggedDriveKeys.contains($0.rawValue.lowercased()) }
         entries.append(contentsOf: loggedNetdisks.map { .netdisk($0) })
-        return entries
+
+        let savedIds = storage.mountedMediaLibraryOrder(isPrivate: isPriv)
+        guard !savedIds.isEmpty, entries.count > 1 else { return entries }
+        var rankMap: [String: Int] = [:]
+        for (idx, id) in savedIds.enumerated() where rankMap[id] == nil {
+            rankMap[id] = idx
+        }
+        let fallbackBase = savedIds.count
+        return entries.enumerated().sorted { lhs, rhs in
+            let lRank = rankMap[lhs.element.stableId] ?? (fallbackBase + lhs.offset)
+            let rRank = rankMap[rhs.element.stableId] ?? (fallbackBase + rhs.offset)
+            return lRank < rRank
+        }.map(\.element)
+    }
+
+    public func saveMountedMediaLibraryOrder(_ entries: [MountedMediaLibraryEntry]) {
+        storage.saveMountedMediaLibraryOrder(entries.map(\.stableId), isPrivate: isPrivacySpaceUnlocked)
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: self)
     }
 
     public func makeMediaLibrarySite(forEmby acc: EmbyAccount) -> CmsSite {
@@ -986,6 +1003,20 @@ public final class AppStateStore {
         if let targetSite = site ?? activeSite, !targetSite.subscriptionId.isEmpty {
             let subOptions = options.filter { $0.subscriptionId == targetSite.subscriptionId }
             if !subOptions.isEmpty {
+                let cleanApi = targetSite.sourceApi.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let exactOwner = subOptions.first(where: { opt in
+                    sitesInDepotOption(opt).contains(where: { cand in
+                        if cand.key == targetSite.key && (cleanApi.isEmpty || cand.sourceApi == cleanApi) {
+                            return true
+                        }
+                        if cand.rawKey == targetSite.rawKey && !cleanApi.isEmpty && cand.sourceApi == cleanApi {
+                            return true
+                        }
+                        return false
+                    })
+                }) {
+                    return exactOwner
+                }
                 if let activeMatch = subOptions.first(where: { $0.isActive }) {
                     return activeMatch
                 }
@@ -2628,6 +2659,60 @@ public final class AppStateStore {
             type: 1,
             api: api,
             isPrivate: isPrivate
+        )
+    }
+
+    /// Resolves the original playback `CmsSite` for a `WatchHistoryItem` across currently visible sites,
+    /// cached multi-depot pools, merged configuration sites, and persisted history source metadata.
+    public func resolveSiteForWatchHistory(_ item: WatchHistoryItem) -> CmsSite {
+        var pool: [CmsSite] = []
+        var seen = Set<String>()
+        func appendUnique(_ list: [CmsSite]) {
+            for site in list where site.isEffectivelyPrivate == isPrivacySpaceUnlocked {
+                let id = "\(site.subscriptionId)|\(site.key)|\(site.sourceApi)"
+                if seen.insert(id).inserted {
+                    pool.append(site)
+                }
+            }
+        }
+        appendUnique(visibleAvailableSites())
+        for opt in allSelectableDepotOptions() {
+            appendUnique(sitesInDepotOption(opt))
+        }
+        appendUnique(config.sites)
+
+        if let resolved = storage.resolveHistorySite(
+            for: item,
+            in: pool,
+            isPrivateFallback: isPrivacySpaceUnlocked
+        ) {
+            return resolved
+        }
+        return Self.makeSyntheticPlaybackSite(
+            key: item.site,
+            name: "续播片源",
+            api: item.sourceApi,
+            isPrivate: isPrivacySpaceUnlocked
+        )
+    }
+
+    public func resolveSiteForFavorite(_ fav: FavoriteItem) -> CmsSite {
+        if let resolved = storage.resolveSite(matching: fav.site, in: visibleAvailableSites()) {
+            return resolved
+        }
+        var depotSites: [CmsSite] = []
+        for opt in allSelectableDepotOptions() {
+            depotSites.append(contentsOf: sitesInDepotOption(opt).filter {
+                $0.isEffectivelyPrivate == isPrivacySpaceUnlocked
+            })
+        }
+        if let resolved = storage.resolveSite(matching: fav.site, in: depotSites) {
+            return resolved
+        }
+        return Self.makeSyntheticPlaybackSite(
+            key: fav.site,
+            name: "收藏片源",
+            isPrivate: isPrivacySpaceUnlocked
         )
     }
 

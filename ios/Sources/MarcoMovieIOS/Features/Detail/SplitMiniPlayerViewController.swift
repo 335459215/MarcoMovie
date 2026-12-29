@@ -6403,6 +6403,7 @@ public final class SplitMiniPlayerViewController: UIViewController,
         }
 
         return combined.filter { ref in
+            if ref.id == activeSourceId { return true }
             if !depotSiteKeys.isEmpty {
                 if depotSiteKeys.contains(ref.site.key) { return true }
                 if ref.site.subscriptionId == option.subscriptionId && depotRawKeys.contains(ref.site.rawKey) {

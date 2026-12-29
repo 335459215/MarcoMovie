@@ -65,11 +65,15 @@ private func makeLibraryEmptyStateView(symbol: String, title: String, subtitle: 
     stack.addArrangedSubview(titleLabel)
     stack.addArrangedSubview(subLabel)
     container.addSubview(stack)
+    let lead = stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 32)
+    lead.priority = UILayoutPriority(999)
+    let trail = stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -32)
+    trail.priority = UILayoutPriority(999)
     NSLayoutConstraint.activate([
         stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
         stack.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -36),
-        stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 32),
-        stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -32),
+        lead,
+        trail,
         stack.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
     ])
     return container
@@ -1132,346 +1136,100 @@ private final class DownloadEpisodeRowCell: UICollectionViewCell {
     }
 }
 
-// MARK: - Pushed Sub-Page 1: Favorites Collection View Controller
+// MARK: - HarmonyOS-Style Unified Favorites & Watch History Hub ("收藏与历史")
 
-public final class FavoritesCollectionViewController: UIViewController,
+public class FavoritesHistoryHubViewController: UIViewController,
     UICollectionViewDelegate,
-    UICollectionViewDataSourcePrefetching {
+    UICollectionViewDataSourcePrefetching,
+    UICollectionViewDragDelegate,
+    UICollectionViewDropDelegate {
 
-    private let store: AppStateStore
+    public enum Segment: Int {
+        case favorites = 0
+        case history = 1
+    }
+
+    private enum HubItem: Hashable {
+        case favorite(FavoriteItem)
+        case history(WatchHistoryItem)
+    }
+
+    private final class PendingPruneFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var armed = false
+
+        func set(_ value: Bool) {
+            lock.lock()
+            armed = value
+            lock.unlock()
+        }
+
+        func take() -> Bool {
+            lock.lock()
+            let wasArmed = armed
+            armed = false
+            lock.unlock()
+            return wasArmed
+        }
+    }
+
+    fileprivate let store: AppStateStore
+    private nonisolated let storageForCleanup: IOSStorageManager
+    private nonisolated let pendingJournalPrune = PendingPruneFlag()
+    private var activeSegment: Segment
+    private var favoriteItems: [FavoriteItem] = []
+    private var historyItems: [WatchHistoryItem] = []
+
+    private let leftBrowserContainer = UIView()
+    private let segmentedHeaderContainer = UIView()
+    private let segmentedBar = MarcoGlassSegmentedBar(titles: ["收藏片单", "观看历史"])
     private var collectionView: UICollectionView!
-    private var dataSource: UICollectionViewDiffableDataSource<Int, FavoriteItem>!
+    private var dataSource: UICollectionViewDiffableDataSource<Int, HubItem>!
+
+    private let splitDividerView = UIView()
+    private let rightDetailContainer = UIView()
+    private let rightPlaceholderView = makeLibraryEmptyStateView(
+        symbol: "rectangle.split.2x1",
+        title: "选择影片查看详情",
+        subtitle: "在左侧切换「收藏片单」或「观看历史」，轻点收藏可同屏浏览详情，轻点历史立即回原站点线路续播。"
+    )
+    private var embeddedDetailNav: UINavigationController?
+    private var isSplitLayoutActive: Bool = false
+    private var leftPaneFullWidthConstraint: NSLayoutConstraint?
+    private var leftPaneSplitWidthConstraint: NSLayoutConstraint?
+    private var splitPaneActiveConstraints: [NSLayoutConstraint] = []
+
     private var needsDataRefresh = false
     private var hasLoadedInitialData = false
-    private var networkObserver: NSObjectProtocol?
-    private var artworkResolveObserver: NSObjectProtocol?
-
-    public init(store: AppStateStore = .shared) {
-        self.store = store
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        if let observer = networkObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = artworkResolveObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    public override func viewDidLoad() {
-        super.viewDidLoad()
-        navigationItem.title = "我的收藏"
-        navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = MarcoColors.canvasBackground
-
-        setupCollectionView()
-        configureDataSource()
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(handleStateChanged), name: .marcoStateDidChange, object: nil)
-        nc.addObserver(self, selector: #selector(handleStateChanged), name: .marcoPrivacyDidChange, object: nil)
-        networkObserver = nc.addObserver(
-            forName: .marcoNetworkEnvironmentDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.reloadVisibleArtworkIfNeeded()
-            }
-        }
-        artworkResolveObserver = nc.addObserver(
-            forName: .marcoPosterArtworkDidResolve,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self, self.isViewLoaded, self.view.window != nil else { return }
-                self.reloadVisibleArtworkIfNeeded()
-            }
-        }
-        hasLoadedInitialData = true
-        needsDataRefresh = false
-        reloadFavorites()
-    }
-
-    public override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        if needsDataRefresh || !hasLoadedInitialData {
-            hasLoadedInitialData = true
-            needsDataRefresh = false
-            reloadFavorites()
-        }
-        reloadVisibleArtworkIfNeeded()
-    }
-
-    private func reloadVisibleArtworkIfNeeded() {
-        guard isViewLoaded, let cv = collectionView else { return }
-        for cell in cv.visibleCells {
-            if let posterCell = cell as? PosterCardCell {
-                posterCell.reloadArtworkIfNeeded()
-            } else if let landscapeCell = cell as? LandscapeCardCell {
-                landscapeCell.reloadArtworkIfNeeded()
-            }
-        }
-    }
-
-    @objc private func handleStateChanged() {
-        if viewIfLoaded?.window == nil {
-            needsDataRefresh = true
-            return
-        }
-        needsDataRefresh = false
-        reloadFavorites()
-    }
-
-    public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        guard isViewLoaded else { return }
-        if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
-            collectionView?.collectionViewLayout.invalidateLayout()
-        }
-    }
-
-    private func setupCollectionView() {
-        let layout = UICollectionViewCompositionalLayout { [weak self] _, env in
-            guard let self = self else { return nil }
-            let isRegular = env.traitCollection.horizontalSizeClass == .regular
-            let margin = MarcoSpacing.horizontalMargin(for: env.traitCollection)
-            let availW = max(env.container.effectiveContentSize.width - margin * 2, 300)
-            let density = self.store.storage.preferences().gridDensity
-            let baseCompactCols = density == "comfortable" ? 2 : 3
-            let baseRegularCols = density == "compact" ? 6 : (density == "comfortable" ? 4 : 5)
-            let cols = isRegular ? max(4, min(6, Int(availW / 162), baseRegularCols)) : baseCompactCols
-            let spacing: CGFloat = isRegular ? 16 : 12
-            let itemW = (availW - spacing * CGFloat(cols - 1)) / CGFloat(cols)
-            let itemH = itemW * 1.5 + 66
-
-            let item = NSCollectionLayoutItem(
-                layoutSize: NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0 / CGFloat(cols)), heightDimension: .absolute(itemH))
-            )
-            let group = NSCollectionLayoutGroup.horizontal(
-                layoutSize: NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(itemH)),
-                subitem: item,
-                count: cols
-            )
-            group.interItemSpacing = .fixed(spacing)
-            let sec = NSCollectionLayoutSection(group: group)
-            sec.interGroupSpacing = 18
-            sec.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: margin, bottom: 24, trailing: margin)
-            return sec
-        }
-
-        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        collectionView.translatesAutoresizingMaskIntoConstraints = false
-        collectionView.backgroundColor = .clear
-        collectionView.delegate = self
-        collectionView.prefetchDataSource = self
-        collectionView.register(PosterCardCell.self, forCellWithReuseIdentifier: PosterCardCell.reuseIdentifier)
-        view.addSubview(collectionView)
-
-        NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-    }
-
-    private func configureDataSource() {
-        dataSource = UICollectionViewDiffableDataSource<Int, FavoriteItem>(collectionView: collectionView) { [weak self] cv, ip, fav in
-            guard let self = self else { return nil }
-            let cell = cv.dequeueReusableCell(withReuseIdentifier: PosterCardCell.reuseIdentifier, for: ip) as! PosterCardCell
-            let isPriv = self.store.isPrivacySpaceUnlocked || self.store.config.isPrivateSiteKey(fav.site)
-            let subtitleMode = self.store.storage.preferences().cardSubtitleMode
-            cell.configure(with: PosterCardModel(
-                id: fav.key,
-                title: fav.title,
-                subtitle: self.subtitleText(for: fav, mode: subtitleMode),
-                badge: self.store.isPrivacySpaceUnlocked && isPriv ? "私密" : nil,
-                posterURL: fav.poster,
-                headers: self.store.headers(forSiteKey: fav.site),
-                isPrivate: isPriv
-            ))
-            return cell
-        }
-    }
-
-    private func subtitleText(for fav: FavoriteItem, mode: String) -> String? {
-        let trimmedRemarks = fav.remarks.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch mode {
-        case "none":
-            return nil
-        case "site":
-            if let resolved = store.storage.resolveSite(matching: fav.site, in: store.visibleAvailableSites()) {
-                let siteName = resolved.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !siteName.isEmpty { return siteName }
-            }
-            return fav.site.isEmpty ? (trimmedRemarks.isEmpty ? nil : trimmedRemarks) : fav.site
-        default:
-            return trimmedRemarks.isEmpty ? nil : trimmedRemarks
-        }
-    }
-
-    @objc private func openSeriesCalendar() {
-        guard !store.isPrivacySpaceUnlocked, !store.isSimulatorDemoMode else { return }
-        let calendar = SeriesCalendarViewController(store: store) { [weak self] item in
-            self?.openFavorite(item, sourceView: nil)
-        }
-        navigationController?.pushViewController(calendar, animated: true)
-    }
-
-    @objc private func reloadFavorites() {
-        navigationItem.rightBarButtonItem = store.isPrivacySpaceUnlocked || store.isSimulatorDemoMode ? nil :
-            UIBarButtonItem(title: "追剧日历", style: .plain, target: self, action: #selector(openSeriesCalendar))
-        let items: [FavoriteItem]
-        #if DEBUG || targetEnvironment(simulator)
-        if store.isSimulatorDemoMode {
-            items = SimulatorDemoFixtures.favorites
-        } else if store.isPrivacySpaceUnlocked {
-            items = store.storage.privateFavorites()
-        } else {
-            items = store.storage.favorites().filter { !store.config.isPrivateSiteKey($0.site) }
-        }
-        #else
-        if store.isPrivacySpaceUnlocked {
-            items = store.storage.privateFavorites()
-        } else {
-            items = store.storage.favorites().filter { !store.config.isPrivateSiteKey($0.site) }
-        }
-        #endif
-
-        var snapshot = NSDiffableDataSourceSnapshot<Int, FavoriteItem>()
-        snapshot.appendSections([0])
-        snapshot.appendItems(items, toSection: 0)
-        dataSource.apply(snapshot, animatingDifferences: false)
-
-        collectionView.backgroundView = items.isEmpty
-            ? makeLibraryEmptyStateView(
-                symbol: "heart.slash",
-                title: "暂无收藏片单",
-                subtitle: "在影片详情页轻点「收藏」，您喜爱的影视作品将在此以海报墙展示。"
-            )
-            : nil
-    }
-
-    public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
-        for ip in indexPaths {
-            guard let fav = dataSource.itemIdentifier(for: ip) else { continue }
-            PosterImageLoader.shared.prefetch(
-                urlString: fav.poster,
-                headers: store.headers(forSiteKey: fav.site),
-                isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(fav.site),
-                title: fav.title
-            )
-        }
-    }
-
-    public func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
-        for ip in indexPaths {
-            guard let fav = dataSource.itemIdentifier(for: ip) else { continue }
-            PosterImageLoader.shared.cancelPrefetch(
-                urlString: fav.poster,
-                headers: store.headers(forSiteKey: fav.site),
-                isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(fav.site)
-            )
-        }
-    }
-
-    public func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard let fav = dataSource.itemIdentifier(for: indexPath) else { return }
-        MarcoHaptics.selection()
-        let cell = collectionView.cellForItem(at: indexPath) as? PosterCardCell
-        openFavorite(fav, sourceView: cell?.zoomSourceView)
-    }
-
-    public func collectionView(
-        _ collectionView: UICollectionView,
-        contextMenuConfigurationForItemAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let fav = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            let openAction = UIAction(title: "查看详情", image: UIImage(systemName: "info.circle")) { _ in
-                let cell = collectionView.cellForItem(at: indexPath) as? PosterCardCell
-                self?.openFavorite(fav, sourceView: cell?.zoomSourceView)
-            }
-            let removeAction = UIAction(title: "取消收藏", image: UIImage(systemName: "heart.slash"), attributes: .destructive) { _ in
-                self?.removeFavorite(fav)
-            }
-            return UIMenu(title: fav.title, children: [openAction, removeAction])
-        }
-    }
-
-    private func openFavorite(_ fav: FavoriteItem, sourceView: UIView?) {
-        let site = store.storage.resolveSite(matching: fav.site, in: store.visibleAvailableSites())
-            ?? AppStateStore.makeSyntheticPlaybackSite(
-                key: fav.site,
-                name: "收藏片源",
-                isPrivate: store.isPrivacySpaceUnlocked
-            )
-        var video = CmsVideo(id: fav.id, title: fav.title, poster: fav.poster, remarks: fav.remarks)
-        #if DEBUG || targetEnvironment(simulator)
-        if store.isSimulatorDemoMode,
-           let demoVideo = SimulatorDemoFixtures.videos.first(where: { $0.id == fav.id })
-        {
-            video = demoVideo
-        }
-        #endif
-        let detail = VideoDetailViewController(store: store, site: site, video: video, autoResumeHistory: nil)
-        MarcoZoomTransitionHelper.push(detail, on: navigationController, from: { [weak sourceView] in sourceView })
-    }
-
-    private func removeFavorite(_ fav: FavoriteItem) {
-        if store.isPrivacySpaceUnlocked {
-            let privFavs = store.storage.privateFavorites()
-            store.storage.savePrivateFavorites(privFavs.filter { $0.key != fav.key })
-            NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
-        } else {
-            store.storage.removeFavorite(site: fav.site, id: fav.id)
-            store.notifyMutatedPublicData()
-        }
-    }
-}
-
-// MARK: - Pushed Sub-Page 2: Watch History List / Poster Wall View Controller
-
-public final class WatchHistoryListViewController: UIViewController,
-    UICollectionViewDelegate,
-    UICollectionViewDataSourcePrefetching {
-
-    private let store: AppStateStore
-    private var collectionView: UICollectionView!
-    private var dataSource: UICollectionViewDiffableDataSource<Int, WatchHistoryItem>!
-    private var needsDataRefresh = false
-    private var hasLoadedInitialData = false
+    private var isPerformingLocalReorder = false
 
     private let undoToastGlass = MarcoGlassSurfaceView(style: .chrome, cornerRadius: MarcoRadii.card)
     private let undoToastLabel = UILabel()
     private let undoToastButton = UIButton(type: .system)
-    private var lastDeletedHistory: WatchHistoryItem?
+    private var lastDeletedHistory: (item: WatchHistoryItem, wasPrivate: Bool)?
     private var undoHideTask: Task<Void, Never>?
     private var networkObserver: NSObjectProtocol?
     private var artworkResolveObserver: NSObjectProtocol?
 
-    public init(store: AppStateStore = .shared) {
+    public var currentSegmentForTesting: Segment { activeSegment }
+
+    public init(store: AppStateStore = .shared, initialSegment: Segment = .favorites) {
         self.store = store
+        self.storageForCleanup = store.storage
+        self.activeSegment = initialSegment
         super.init(nibName: nil, bundle: nil)
     }
 
     @available(*, unavailable)
-    required init?(coder: NSCoder) {
+    public required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
     deinit {
         undoHideTask?.cancel()
+        if pendingJournalPrune.take() {
+            storageForCleanup.pruneViewingJournal()
+        }
         if let observer = networkObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -1483,17 +1241,18 @@ public final class WatchHistoryListViewController: UIViewController,
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        navigationItem.title = "观影记录"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = MarcoColors.canvasBackground
 
+        setupSplitContainersAndHeader()
         setupCollectionView()
         setupUndoToastBar()
         configureDataSource()
+        segmentedBar.setSelectedIndex(activeSegment.rawValue, animated: false)
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleStateChanged), name: .marcoStateDidChange, object: nil)
-        nc.addObserver(self, selector: #selector(handleStateChanged), name: .marcoPrivacyDidChange, object: nil)
+        nc.addObserver(self, selector: #selector(handlePrivacyChanged), name: .marcoPrivacyDidChange, object: nil)
         networkObserver = nc.addObserver(
             forName: .marcoNetworkEnvironmentDidChange,
             object: nil,
@@ -1513,62 +1272,245 @@ public final class WatchHistoryListViewController: UIViewController,
                 self.reloadVisibleArtworkIfNeeded()
             }
         }
+
         hasLoadedInitialData = true
         needsDataRefresh = false
-        reloadHistory()
+        updateSplitPaneGeometry(animated: false)
+        reloadHubData(animated: false)
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(false, animated: animated)
+        updateSplitPaneGeometry(animated: false)
         if needsDataRefresh || !hasLoadedInitialData {
             hasLoadedInitialData = true
             needsDataRefresh = false
-            reloadHistory()
+            reloadHubData(animated: false)
         }
         reloadVisibleArtworkIfNeeded()
     }
 
-    private func reloadVisibleArtworkIfNeeded(force: Bool = false) {
-        guard isViewLoaded, let cv = collectionView else { return }
-        for cell in cv.visibleCells {
-            if let historyCell = cell as? HistoryPosterWallCell {
-                historyCell.reloadArtworkIfNeeded(force: force)
-            } else if let posterCell = cell as? PosterCardCell {
-                posterCell.reloadArtworkIfNeeded()
-            }
-        }
-    }
-
-    @objc private func handleStateChanged() {
-        if viewIfLoaded?.window == nil {
-            needsDataRefresh = true
-            return
-        }
-        needsDataRefresh = false
-        reloadHistory()
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateSplitPaneGeometry(animated: false)
     }
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         guard isViewLoaded else { return }
         if previousTraitCollection?.horizontalSizeClass != traitCollection.horizontalSizeClass {
+            updateSplitPaneGeometry(animated: true)
             collectionView?.collectionViewLayout.invalidateLayout()
         }
+    }
+
+    public func selectHubSegment(_ segment: Segment, animated: Bool = true) {
+        let changed = activeSegment != segment
+        activeSegment = segment
+        if isViewLoaded {
+            segmentedBar.setSelectedIndex(segment.rawValue, animated: animated)
+            if changed {
+                reloadHubData(animated: animated)
+            }
+        }
+    }
+
+    // MARK: - Layout & Split Pane Setup (HarmonyOS OhosLibraryPanes Parity)
+
+    private func setupSplitContainersAndHeader() {
+        leftBrowserContainer.translatesAutoresizingMaskIntoConstraints = false
+        leftBrowserContainer.backgroundColor = .clear
+        view.addSubview(leftBrowserContainer)
+
+        splitDividerView.translatesAutoresizingMaskIntoConstraints = false
+        splitDividerView.backgroundColor = MarcoColors.separator
+        splitDividerView.isHidden = true
+        view.addSubview(splitDividerView)
+
+        rightDetailContainer.translatesAutoresizingMaskIntoConstraints = false
+        rightDetailContainer.backgroundColor = MarcoColors.canvasBackground
+        rightDetailContainer.isHidden = true
+        view.addSubview(rightDetailContainer)
+
+        rightPlaceholderView.translatesAutoresizingMaskIntoConstraints = false
+        rightDetailContainer.addSubview(rightPlaceholderView)
+
+        segmentedHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
+        segmentedHeaderContainer.backgroundColor = .clear
+        leftBrowserContainer.addSubview(segmentedHeaderContainer)
+
+        segmentedBar.translatesAutoresizingMaskIntoConstraints = false
+        segmentedBar.accessibilityIdentifier = "marco.library.hub_segmented_bar"
+        segmentedBar.onSelectionChanged = { [weak self] idx in
+            guard let self = self, let next = Segment(rawValue: idx) else { return }
+            self.activeSegment = next
+            self.finalizePendingHistoryDeleteIfNeeded()
+            self.lastDeletedHistory = nil
+            self.hideUndoToast()
+            self.reloadHubData(animated: true)
+        }
+        segmentedHeaderContainer.addSubview(segmentedBar)
+
+        let fullW = leftBrowserContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        let splitW = leftBrowserContainer.widthAnchor.constraint(equalToConstant: 380)
+        leftPaneFullWidthConstraint = fullW
+        leftPaneSplitWidthConstraint = splitW
+
+        let guide = view.safeAreaLayoutGuide
+        splitPaneActiveConstraints = [
+            splitDividerView.topAnchor.constraint(equalTo: guide.topAnchor),
+            splitDividerView.leadingAnchor.constraint(equalTo: leftBrowserContainer.trailingAnchor),
+            splitDividerView.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 1.0)),
+            splitDividerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            rightDetailContainer.topAnchor.constraint(equalTo: guide.topAnchor),
+            rightDetailContainer.leadingAnchor.constraint(equalTo: splitDividerView.trailingAnchor),
+            rightDetailContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            rightDetailContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            rightPlaceholderView.topAnchor.constraint(equalTo: rightDetailContainer.topAnchor),
+            rightPlaceholderView.leadingAnchor.constraint(equalTo: rightDetailContainer.leadingAnchor),
+            rightPlaceholderView.trailingAnchor.constraint(equalTo: rightDetailContainer.trailingAnchor),
+            rightPlaceholderView.bottomAnchor.constraint(equalTo: rightDetailContainer.bottomAnchor),
+        ]
+
+        let barLead = segmentedBar.leadingAnchor.constraint(greaterThanOrEqualTo: segmentedHeaderContainer.leadingAnchor, constant: 16)
+        barLead.priority = UILayoutPriority(999)
+        let barTrail = segmentedBar.trailingAnchor.constraint(lessThanOrEqualTo: segmentedHeaderContainer.trailingAnchor, constant: -16)
+        barTrail.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            leftBrowserContainer.topAnchor.constraint(equalTo: guide.topAnchor),
+            leftBrowserContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leftBrowserContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            fullW,
+
+            segmentedHeaderContainer.topAnchor.constraint(equalTo: leftBrowserContainer.topAnchor, constant: 8),
+            segmentedHeaderContainer.leadingAnchor.constraint(equalTo: leftBrowserContainer.leadingAnchor),
+            segmentedHeaderContainer.trailingAnchor.constraint(equalTo: leftBrowserContainer.trailingAnchor),
+
+            segmentedBar.topAnchor.constraint(equalTo: segmentedHeaderContainer.topAnchor, constant: 2),
+            segmentedBar.bottomAnchor.constraint(equalTo: segmentedHeaderContainer.bottomAnchor, constant: -4),
+            segmentedBar.centerXAnchor.constraint(equalTo: segmentedHeaderContainer.centerXAnchor),
+            barLead,
+            barTrail,
+            segmentedBar.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
+        ])
+        let barStretch = segmentedBar.widthAnchor.constraint(equalTo: segmentedHeaderContainer.widthAnchor, constant: -32)
+        barStretch.priority = .defaultHigh
+        barStretch.isActive = true
+    }
+
+    private func updateSplitPaneGeometry(animated: Bool) {
+        let totalW = view.bounds.width
+        guard totalW > 0 else { return }
+        let wantSplit = traitCollection.horizontalSizeClass == .regular && totalW >= 740
+        let targetLeftW = min(440, max(320, (totalW * 0.38).rounded()))
+
+        let modeChanged = (wantSplit != isSplitLayoutActive)
+        let widthChanged = wantSplit && abs((leftPaneSplitWidthConstraint?.constant ?? 0) - targetLeftW) > 1.0
+        guard modeChanged || widthChanged else { return }
+
+        if !wantSplit && modeChanged {
+            clearInlineDetailPane()
+        }
+        isSplitLayoutActive = wantSplit
+        let applyChanges = {
+            if wantSplit {
+                self.leftPaneFullWidthConstraint?.isActive = false
+                self.leftPaneSplitWidthConstraint?.constant = targetLeftW
+                self.leftPaneSplitWidthConstraint?.isActive = true
+                NSLayoutConstraint.activate(self.splitPaneActiveConstraints)
+                self.splitDividerView.isHidden = false
+                self.rightDetailContainer.isHidden = false
+            } else {
+                NSLayoutConstraint.deactivate(self.splitPaneActiveConstraints)
+                self.leftPaneSplitWidthConstraint?.isActive = false
+                self.leftPaneFullWidthConstraint?.isActive = true
+                self.splitDividerView.isHidden = true
+                self.rightDetailContainer.isHidden = true
+            }
+            self.collectionView?.collectionViewLayout.invalidateLayout()
+            if animated && self.view.window != nil {
+                self.view.layoutIfNeeded()
+            }
+        }
+
+        if animated && view.window != nil {
+            MarcoMotion.animateSpring(duration: 0.42, dampingRatio: 0.86, animations: applyChanges)
+        } else {
+            applyChanges()
+        }
+    }
+
+    private func mountInlineDetailInSplitPane(_ detail: VideoDetailViewController) {
+        if let oldNav = embeddedDetailNav {
+            oldNav.willMove(toParent: nil)
+            oldNav.view.removeFromSuperview()
+            oldNav.removeFromParent()
+            embeddedDetailNav = nil
+        }
+
+        detail.onInlineSplitClose = { [weak self] in
+            self?.clearInlineDetailPane()
+        }
+        detail.outerPlaybackNavigationProvider = { [weak self] in
+            self?.navigationController
+        }
+
+        let childNav = UINavigationController(rootViewController: detail)
+        addChild(childNav)
+        childNav.view.translatesAutoresizingMaskIntoConstraints = false
+        childNav.view.alpha = 0
+        rightDetailContainer.addSubview(childNav.view)
+        NSLayoutConstraint.activate([
+            childNav.view.topAnchor.constraint(equalTo: rightDetailContainer.topAnchor),
+            childNav.view.leadingAnchor.constraint(equalTo: rightDetailContainer.leadingAnchor),
+            childNav.view.trailingAnchor.constraint(equalTo: rightDetailContainer.trailingAnchor),
+            childNav.view.bottomAnchor.constraint(equalTo: rightDetailContainer.bottomAnchor),
+        ])
+        childNav.didMove(toParent: self)
+        embeddedDetailNav = childNav
+        rightPlaceholderView.isHidden = true
+
+        MarcoMotion.animateBezier(duration: 0.24, curve: MarcoMotion.snappyControlPoints) {
+            childNav.view.alpha = 1
+        }
+    }
+
+    private func clearInlineDetailPane() {
+        guard let oldNav = embeddedDetailNav else { return }
+        oldNav.willMove(toParent: nil)
+        oldNav.view.removeFromSuperview()
+        oldNav.removeFromParent()
+        embeddedDetailNav = nil
+        rightPlaceholderView.isHidden = false
     }
 
     private func setupCollectionView() {
         let layout = UICollectionViewCompositionalLayout { [weak self] _, env in
             guard let self = self else { return nil }
-            let isRegular = env.traitCollection.horizontalSizeClass == .regular
-            let margin = MarcoSpacing.horizontalMargin(for: env.traitCollection)
-            let availW = max(env.container.effectiveContentSize.width - margin * 2, 300)
+            let containerW = env.container.effectiveContentSize.width
+            let isSplitLeft = self.isSplitLayoutActive
+            let isRegular = !isSplitLeft && env.traitCollection.horizontalSizeClass == .regular
+            let margin: CGFloat = isSplitLeft ? 16 : MarcoSpacing.horizontalMargin(for: env.traitCollection)
+            let availW = max(containerW - margin * 2, 240)
             let density = self.store.storage.preferences().gridDensity
             let baseCompactCols = density == "comfortable" ? 2 : 3
             let baseRegularCols = density == "compact" ? 6 : (density == "comfortable" ? 4 : 5)
-            let cols = isRegular ? max(4, min(6, Int(availW / 162), baseRegularCols)) : baseCompactCols
+            let cols: Int
+            if isSplitLeft {
+                cols = availW >= 360 && density != "comfortable" ? 3 : 2
+            } else if isRegular {
+                cols = max(4, min(6, Int(availW / 162), baseRegularCols))
+            } else {
+                cols = baseCompactCols
+            }
             let spacing: CGFloat = isRegular ? 16 : 12
             let itemW = (availW - spacing * CGFloat(cols - 1)) / CGFloat(cols)
-            let itemH = itemW * 1.5 + 48
+            let extraCaptionH: CGFloat = self.activeSegment == .favorites ? 62 : 48
+            let itemH = itemW * 1.5 + extraCaptionH
 
             let item = NSCollectionLayoutItem(
                 layoutSize: NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0 / CGFloat(cols)), heightDimension: .absolute(itemH))
@@ -1581,7 +1523,7 @@ public final class WatchHistoryListViewController: UIViewController,
             group.interItemSpacing = .fixed(spacing)
             let sec = NSCollectionLayoutSection(group: group)
             sec.interGroupSpacing = 18
-            sec.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: margin, bottom: 24, trailing: margin)
+            sec.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: margin, bottom: 28, trailing: margin)
             return sec
         }
 
@@ -1590,14 +1532,19 @@ public final class WatchHistoryListViewController: UIViewController,
         collectionView.backgroundColor = .clear
         collectionView.delegate = self
         collectionView.prefetchDataSource = self
+        collectionView.dragInteractionEnabled = true
+        collectionView.dragDelegate = self
+        collectionView.dropDelegate = self
+        collectionView.accessibilityIdentifier = "marco.library.hub_collection"
+        collectionView.register(PosterCardCell.self, forCellWithReuseIdentifier: PosterCardCell.reuseIdentifier)
         collectionView.register(HistoryPosterWallCell.self, forCellWithReuseIdentifier: HistoryPosterWallCell.reuseIdentifier)
-        view.addSubview(collectionView)
+        leftBrowserContainer.addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            collectionView.topAnchor.constraint(equalTo: segmentedHeaderContainer.bottomAnchor, constant: 2),
+            collectionView.leadingAnchor.constraint(equalTo: leftBrowserContainer.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: leftBrowserContainer.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: leftBrowserContainer.bottomAnchor),
         ])
     }
 
@@ -1622,10 +1569,20 @@ public final class WatchHistoryListViewController: UIViewController,
         undoToastGlass.contentView.addSubview(undoToastButton)
 
         let guide = view.safeAreaLayoutGuide
+        let centerToast = undoToastGlass.centerXAnchor.constraint(equalTo: leftBrowserContainer.centerXAnchor)
+        centerToast.priority = .defaultHigh
+        let toastLeadSafe = undoToastGlass.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 16)
+        toastLeadSafe.priority = UILayoutPriority(999)
+        let toastTrailLeft = undoToastGlass.trailingAnchor.constraint(lessThanOrEqualTo: leftBrowserContainer.trailingAnchor, constant: -16)
+        toastTrailLeft.priority = UILayoutPriority(999)
+        let toastTrailSafe = undoToastGlass.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -16)
+        toastTrailSafe.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
-            undoToastGlass.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
-            undoToastGlass.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 18),
-            undoToastGlass.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -18),
+            centerToast,
+            toastLeadSafe,
+            toastTrailLeft,
+            toastTrailSafe,
             undoToastGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
             undoToastGlass.heightAnchor.constraint(equalToConstant: 48),
             undoToastGlass.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -16),
@@ -1640,101 +1597,289 @@ public final class WatchHistoryListViewController: UIViewController,
     }
 
     private func configureDataSource() {
-        dataSource = UICollectionViewDiffableDataSource<Int, WatchHistoryItem>(collectionView: collectionView) { [weak self] cv, ip, hist in
+        dataSource = UICollectionViewDiffableDataSource<Int, HubItem>(collectionView: collectionView) { [weak self] cv, ip, item in
             guard let self = self else { return nil }
-            let cell = cv.dequeueReusableCell(withReuseIdentifier: HistoryPosterWallCell.reuseIdentifier, for: ip) as! HistoryPosterWallCell
-            cell.configure(
-                item: hist,
-                headers: self.store.headers(forSiteKey: hist.site),
-                isPrivate: self.store.isPrivacySpaceUnlocked || self.store.config.isPrivateSiteKey(hist.site)
-            )
-            return cell
+            switch item {
+            case .favorite(let fav):
+                let cell = cv.dequeueReusableCell(withReuseIdentifier: PosterCardCell.reuseIdentifier, for: ip) as! PosterCardCell
+                let isPriv = self.store.isPrivacySpaceUnlocked || self.store.config.isPrivateSiteKey(fav.site)
+                let subtitleMode = self.store.storage.preferences().cardSubtitleMode
+                cell.configure(with: PosterCardModel(
+                    id: fav.key,
+                    title: fav.title,
+                    subtitle: self.subtitleText(for: fav, mode: subtitleMode),
+                    badge: self.store.isPrivacySpaceUnlocked && isPriv ? "私密" : nil,
+                    posterURL: fav.poster,
+                    headers: self.store.headers(forSiteKey: fav.site),
+                    isPrivate: isPriv
+                ))
+                return cell
+
+            case .history(let hist):
+                let cell = cv.dequeueReusableCell(withReuseIdentifier: HistoryPosterWallCell.reuseIdentifier, for: ip) as! HistoryPosterWallCell
+                cell.configure(
+                    item: hist,
+                    headers: self.store.headers(forSiteKey: hist.site),
+                    isPrivate: self.store.isPrivacySpaceUnlocked || self.store.config.isPrivateSiteKey(hist.site)
+                )
+                return cell
+            }
         }
     }
 
-    @objc private func reloadHistory() {
-        let items = store.visibleWatchHistory()
-        var snapshot = NSDiffableDataSourceSnapshot<Int, WatchHistoryItem>()
-        snapshot.appendSections([0])
-        snapshot.appendItems(items, toSection: 0)
-        dataSource.apply(snapshot, animatingDifferences: false)
+    private func subtitleText(for fav: FavoriteItem, mode: String) -> String? {
+        let trimmedRemarks = fav.remarks.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case "none":
+            return nil
+        case "site":
+            let resolved = store.resolveSiteForFavorite(fav)
+            let siteName = resolved.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !siteName.isEmpty && siteName != "收藏片源" { return siteName }
+            return fav.site.isEmpty ? (trimmedRemarks.isEmpty ? nil : trimmedRemarks) : fav.site
+        default:
+            return trimmedRemarks.isEmpty ? nil : trimmedRemarks
+        }
+    }
 
-        if !items.isEmpty && !store.isSimulatorDemoMode {
-            let clearItem = UIBarButtonItem(title: "清空", style: .plain, target: self, action: #selector(confirmClearAll))
-            clearItem.tintColor = MarcoColors.destructive
-            navigationItem.rightBarButtonItem = clearItem
+    // MARK: - Data Loading & HarmonyOS Header Actions
+
+    @objc private func handlePrivacyChanged() {
+        finalizePendingHistoryDeleteIfNeeded()
+        lastDeletedHistory = nil
+        hideUndoToast()
+        clearInlineDetailPane()
+        handleStateChanged()
+    }
+
+    @objc private func handleStateChanged() {
+        if isPerformingLocalReorder { return }
+        if viewIfLoaded?.window == nil {
+            needsDataRefresh = true
+            return
+        }
+        needsDataRefresh = false
+        reloadHubData(animated: false)
+    }
+
+    private func reloadVisibleArtworkIfNeeded(force: Bool = false) {
+        guard isViewLoaded, let cv = collectionView else { return }
+        for cell in cv.visibleCells {
+            if let historyCell = cell as? HistoryPosterWallCell {
+                historyCell.reloadArtworkIfNeeded(force: force)
+            } else if let posterCell = cell as? PosterCardCell {
+                posterCell.reloadArtworkIfNeeded()
+            } else if let landscapeCell = cell as? LandscapeCardCell {
+                landscapeCell.reloadArtworkIfNeeded()
+            }
+        }
+    }
+
+    private func fetchCurrentFavorites() -> [FavoriteItem] {
+        #if DEBUG || targetEnvironment(simulator)
+        if store.isSimulatorDemoMode {
+            var seen = Set<String>()
+            return SimulatorDemoFixtures.favorites.filter { seen.insert($0.key).inserted }
+        }
+        #endif
+        if store.isPrivacySpaceUnlocked {
+            return store.storage.privateFavorites()
+        }
+        return store.storage.visiblePublicFavorites(for: store.config)
+    }
+
+    private func makePrivacyHistoryIsolationView() -> UIView {
+        let container = UIView()
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.alignment = .center
+
+        let icon = UIImageView(image: MarcoSymbols.image(
+            "eye.slash.fill",
+            pointSize: 40,
+            weight: .semibold,
+            hierarchicalColor: MarcoColors.privacyAccent
+        ))
+        icon.contentMode = .scaleAspectFit
+
+        let titleLabel = UILabel()
+        titleLabel.text = "隐私模式不保留任何观看历史记录"
+        titleLabel.font = MarcoTypography.sectionHeader
+        titleLabel.textColor = MarcoColors.primaryText
+        titleLabel.textAlignment = .center
+        titleLabel.numberOfLines = 0
+
+        let subLabel = UILabel()
+        subLabel.text = "隐私分组中的播放进度、搜索与收藏均与正常模式完全隔离"
+        subLabel.font = MarcoTypography.body
+        subLabel.textColor = MarcoColors.secondaryText
+        subLabel.textAlignment = .center
+        subLabel.numberOfLines = 0
+
+        stack.addArrangedSubview(icon)
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(subLabel)
+        container.addSubview(stack)
+        let lead = stack.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 32)
+        lead.priority = UILayoutPriority(999)
+        let trail = stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -32)
+        trail.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -30),
+            lead,
+            trail,
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
+        ])
+        return container
+    }
+
+    private func updateNavigationHeaderActions() {
+        let isPriv = store.isPrivacySpaceUnlocked
+        navigationItem.title = isPriv ? "隐私片库" : "收藏与历史"
+
+        guard !isPriv, !store.isSimulatorDemoMode else {
+            navigationItem.rightBarButtonItems = nil
+            return
+        }
+
+        var barItems: [UIBarButtonItem] = []
+        switch activeSegment {
+        case .favorites:
+            let calItem = UIBarButtonItem(
+                title: "追剧日历",
+                style: .plain,
+                target: self,
+                action: #selector(openSeriesCalendar)
+            )
+            calItem.accessibilityIdentifier = "marco.library.hub_calendar"
+            barItems.append(calItem)
+        case .history:
+            if !historyItems.isEmpty {
+                let clearItem = UIBarButtonItem(
+                    title: "清空记录",
+                    style: .plain,
+                    target: self,
+                    action: #selector(confirmClearAll)
+                )
+                clearItem.tintColor = MarcoColors.destructive
+                clearItem.accessibilityIdentifier = "marco.library.hub_clear_history"
+                barItems.append(clearItem)
+            }
+        }
+
+        if store.isAiLabUnlocked {
+            let aiItem = UIBarButtonItem(
+                image: MarcoSymbols.image("sparkles", pointSize: 15, weight: .semibold),
+                style: .plain,
+                target: self,
+                action: #selector(openAiCurator)
+            )
+            aiItem.tintColor = UIColor(red: 0.58, green: 0.36, blue: 0.96, alpha: 1.0)
+            aiItem.accessibilityLabel = "AI 策展荐片"
+            aiItem.accessibilityIdentifier = "marco.library.hub_ai_curate"
+            barItems.append(aiItem)
+        }
+
+        navigationItem.rightBarButtonItems = barItems.isEmpty ? nil : barItems
+    }
+
+    private func reloadHubData(animated: Bool) {
+        let isPriv = store.isPrivacySpaceUnlocked
+        favoriteItems = fetchCurrentFavorites()
+        if isPriv {
+            historyItems = []
         } else {
-            navigationItem.rightBarButtonItem = nil
+            var seenHistoryKeys = Set<String>()
+            historyItems = store.visibleWatchHistory().filter { seenHistoryKeys.insert($0.key).inserted }
         }
 
-        collectionView.backgroundView = items.isEmpty
-            ? makeLibraryEmptyStateView(
-                symbol: "clock",
-                title: "暂无观影记录",
-                subtitle: "播放任意影片后，观看进度与续播断点将自动记录在这里。"
-            )
-            : nil
-    }
+        segmentedBar.updateBadges([
+            favoriteItems.isEmpty ? nil : "\(favoriteItems.count)",
+            (!isPriv && !historyItems.isEmpty) ? "\(historyItems.count)" : nil,
+        ])
+        updateNavigationHeaderActions()
+        collectionView.collectionViewLayout.invalidateLayout()
 
-    public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
-        for ip in indexPaths {
-            guard let hist = dataSource.itemIdentifier(for: ip) else { continue }
-            PosterImageLoader.shared.prefetch(
-                urlString: hist.poster,
-                headers: store.headers(forSiteKey: hist.site),
-                isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(hist.site),
-                title: hist.title,
-                maxPixelDimension: 480
-            )
+        var snapshot = NSDiffableDataSourceSnapshot<Int, HubItem>()
+        snapshot.appendSections([0])
+        switch activeSegment {
+        case .favorites:
+            snapshot.appendItems(favoriteItems.map { .favorite($0) }, toSection: 0)
+            collectionView.backgroundView = favoriteItems.isEmpty
+                ? makeLibraryEmptyStateView(
+                    symbol: "heart.slash",
+                    title: isPriv ? "暂无隐私收藏" : "暂无收藏片单",
+                    subtitle: "在影片详情页轻点「收藏」，喜爱的影视作品将在此以海报墙展示；长按拖拽可自由排序。"
+                )
+                : nil
+
+        case .history:
+            if isPriv {
+                collectionView.backgroundView = makePrivacyHistoryIsolationView()
+            } else {
+                snapshot.appendItems(historyItems.map { .history($0) }, toSection: 0)
+                collectionView.backgroundView = historyItems.isEmpty
+                    ? makeLibraryEmptyStateView(
+                        symbol: "clock",
+                        title: "暂无观看历史",
+                        subtitle: "播放任意影片后，原站点线路与续播断点将自动记录在这里。"
+                    )
+                    : nil
+            }
         }
+
+        dataSource.apply(snapshot, animatingDifferences: animated && view.window != nil)
     }
 
-    public func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
-        for ip in indexPaths {
-            guard let hist = dataSource.itemIdentifier(for: ip) else { continue }
-            PosterImageLoader.shared.cancelPrefetch(
-                urlString: hist.poster,
-                headers: store.headers(forSiteKey: hist.site),
-                isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(hist.site)
-            )
+    // MARK: - Actions & Navigation
+
+    @objc private func openSeriesCalendar() {
+        guard !store.isPrivacySpaceUnlocked, !store.isSimulatorDemoMode else { return }
+        let calendar = SeriesCalendarViewController(store: store) { [weak self] item in
+            self?.openFavorite(item, sourceView: nil, preferFullPush: true)
         }
+        navigationController?.pushViewController(calendar, animated: true)
     }
 
-    public func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard let hist = dataSource.itemIdentifier(for: indexPath) else { return }
+    @objc private func openAiCurator() {
+        guard !store.isPrivacySpaceUnlocked else { return }
         MarcoHaptics.selection()
-        let cell = collectionView.cellForItem(at: indexPath) as? HistoryPosterWallCell
-        openHistory(hist, autoResume: true, sourceView: cell?.zoomSourceView)
+        if store.isAiLabUnlocked && store.hasUsableAiCredentials() {
+            let reportVC = ViewingYearViewController(
+                store: store,
+                initialGranularity: .month,
+                autoRunAiAnalysis: true
+            )
+            navigationController?.pushViewController(reportVC, animated: true)
+        } else {
+            let aiSettings = AiLabSettingsViewController(store: store)
+            navigationController?.pushViewController(aiSettings, animated: true)
+        }
     }
 
-    public func collectionView(
-        _ collectionView: UICollectionView,
-        contextMenuConfigurationForItemAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let hist = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            let cell = collectionView.cellForItem(at: indexPath) as? HistoryPosterWallCell
-            let resumeAction = UIAction(title: "继续播放", image: UIImage(systemName: "play.fill")) { _ in
-                self?.openHistory(hist, autoResume: true, sourceView: cell?.zoomSourceView)
-            }
-            let detailAction = UIAction(title: "查看详情", image: UIImage(systemName: "info.circle")) { _ in
-                self?.openHistory(hist, autoResume: false, sourceView: cell?.zoomSourceView)
-            }
-            let deleteAction = UIAction(title: "删除记录", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
-                self?.deleteHistoryWithUndo(hist)
-            }
-            return UIMenu(title: hist.title, children: [resumeAction, detailAction, deleteAction])
+    private func openFavorite(_ fav: FavoriteItem, sourceView: UIView?, preferFullPush: Bool = false) {
+        let site = store.resolveSiteForFavorite(fav)
+        var video = CmsVideo(id: fav.id, title: fav.title, poster: fav.poster, remarks: fav.remarks)
+        #if DEBUG || targetEnvironment(simulator)
+        if store.isSimulatorDemoMode,
+           let demoVideo = SimulatorDemoFixtures.videos.first(where: { $0.id == fav.id })
+        {
+            video = demoVideo
+        }
+        #endif
+        let detail = VideoDetailViewController(store: store, site: site, video: video, autoResumeHistory: nil)
+        if isSplitLayoutActive && !preferFullPush {
+            mountInlineDetailInSplitPane(detail)
+        } else {
+            MarcoZoomTransitionHelper.push(detail, on: navigationController, from: { [weak sourceView] in sourceView })
         }
     }
 
     private func openHistory(_ hist: WatchHistoryItem, autoResume: Bool, sourceView: UIView?) {
-        let site = store.storage.resolveSite(matching: hist.site, in: store.visibleAvailableSites())
-            ?? AppStateStore.makeSyntheticPlaybackSite(
-                key: hist.site,
-                name: "续播片源",
-                isPrivate: store.isPrivacySpaceUnlocked
-            )
+        let site = store.resolveSiteForWatchHistory(hist)
         var video = CmsVideo(id: hist.id, title: hist.title, poster: hist.poster)
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode,
@@ -1749,13 +1894,226 @@ public final class WatchHistoryListViewController: UIViewController,
             video: video,
             autoResumeHistory: autoResume ? hist : nil
         )
-        MarcoZoomTransitionHelper.push(detail, on: navigationController, from: { [weak sourceView] in sourceView })
+        if !autoResume && isSplitLayoutActive {
+            mountInlineDetailInSplitPane(detail)
+        } else {
+            MarcoZoomTransitionHelper.push(detail, on: navigationController, from: { [weak sourceView] in sourceView })
+        }
+    }
+
+    private func removeFavorite(_ fav: FavoriteItem) {
+        if store.isPrivacySpaceUnlocked {
+            let privFavs = store.storage.privateFavorites()
+            store.storage.savePrivateFavorites(privFavs.filter { $0.key != fav.key })
+            NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
+        } else {
+            store.storage.removeFavorite(site: fav.site, id: fav.id)
+            store.notifyMutatedPublicData()
+        }
+    }
+
+    private func persistReorderedFavorites(_ reordered: [FavoriteItem]) {
+        isPerformingLocalReorder = true
+        defer { isPerformingLocalReorder = false }
+        if store.isPrivacySpaceUnlocked {
+            store.storage.savePrivateFavorites(reordered)
+            NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
+        } else {
+            store.storage.reorderPublicFavorites(reordered, config: store.config)
+            store.notifyMutatedPublicData()
+        }
+    }
+
+    // MARK: - UICollectionViewDelegate & Prefetching
+
+    public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        for ip in indexPaths {
+            guard let item = dataSource.itemIdentifier(for: ip) else { continue }
+            switch item {
+            case .favorite(let fav):
+                PosterImageLoader.shared.prefetch(
+                    urlString: fav.poster,
+                    headers: store.headers(forSiteKey: fav.site),
+                    isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(fav.site),
+                    title: fav.title
+                )
+            case .history(let hist):
+                PosterImageLoader.shared.prefetch(
+                    urlString: hist.poster,
+                    headers: store.headers(forSiteKey: hist.site),
+                    isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(hist.site),
+                    title: hist.title,
+                    maxPixelDimension: 480
+                )
+            }
+        }
+    }
+
+    public func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        for ip in indexPaths {
+            guard let item = dataSource.itemIdentifier(for: ip) else { continue }
+            switch item {
+            case .favorite(let fav):
+                PosterImageLoader.shared.cancelPrefetch(
+                    urlString: fav.poster,
+                    headers: store.headers(forSiteKey: fav.site),
+                    isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(fav.site)
+                )
+            case .history(let hist):
+                PosterImageLoader.shared.cancelPrefetch(
+                    urlString: hist.poster,
+                    headers: store.headers(forSiteKey: hist.site),
+                    isPrivate: store.isPrivacySpaceUnlocked || store.config.isPrivateSiteKey(hist.site)
+                )
+            }
+        }
+    }
+
+    public func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
+        MarcoHaptics.selection()
+        switch item {
+        case .favorite(let fav):
+            let cell = collectionView.cellForItem(at: indexPath) as? PosterCardCell
+            openFavorite(fav, sourceView: cell?.zoomSourceView)
+        case .history(let hist):
+            let cell = collectionView.cellForItem(at: indexPath) as? HistoryPosterWallCell
+            openHistory(hist, autoResume: true, sourceView: cell?.zoomSourceView)
+        }
+    }
+
+    public func collectionView(
+        _ collectionView: UICollectionView,
+        contextMenuConfigurationForItemAt indexPath: IndexPath,
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        switch item {
+        case .favorite(let fav):
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                let cell = collectionView.cellForItem(at: indexPath) as? PosterCardCell
+                var actions: [UIAction] = []
+                let openAction = UIAction(title: "查看详情", image: UIImage(systemName: "info.circle")) { _ in
+                    self?.openFavorite(fav, sourceView: cell?.zoomSourceView)
+                }
+                actions.append(openAction)
+                if self?.isSplitLayoutActive == true {
+                    let fullAction = UIAction(title: "全屏打开详情", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { _ in
+                        self?.openFavorite(fav, sourceView: cell?.zoomSourceView, preferFullPush: true)
+                    }
+                    actions.append(fullAction)
+                }
+                let removeAction = UIAction(title: "取消收藏", image: UIImage(systemName: "heart.slash"), attributes: .destructive) { _ in
+                    self?.removeFavorite(fav)
+                }
+                actions.append(removeAction)
+                return UIMenu(title: fav.title, children: actions)
+            }
+
+        case .history(let hist):
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                let cell = collectionView.cellForItem(at: indexPath) as? HistoryPosterWallCell
+                let resumeAction = UIAction(title: "原站点线路续播", image: UIImage(systemName: "play.fill")) { _ in
+                    self?.openHistory(hist, autoResume: true, sourceView: cell?.zoomSourceView)
+                }
+                let detailAction = UIAction(title: "查看详情", image: UIImage(systemName: "info.circle")) { _ in
+                    self?.openHistory(hist, autoResume: false, sourceView: cell?.zoomSourceView)
+                }
+                let deleteAction = UIAction(title: "删除记录", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    self?.deleteHistoryWithUndo(hist)
+                }
+                return UIMenu(title: hist.title, children: [resumeAction, detailAction, deleteAction])
+            }
+        }
+    }
+
+    // MARK: - Drag-and-Drop Favorites Reordering (dnd-kit Pre-emptive Displacement & Smooth Drop)
+
+    public func collectionView(
+        _ collectionView: UICollectionView,
+        itemsForBeginning session: UIDragSession,
+        at indexPath: IndexPath
+    ) -> [UIDragItem] {
+        guard activeSegment == .favorites,
+              !store.isSimulatorDemoMode,
+              favoriteItems.count > 1,
+              let item = dataSource.itemIdentifier(for: indexPath),
+              case .favorite(let fav) = item
+        else {
+            return []
+        }
+        MarcoHaptics.selection()
+        let provider = NSItemProvider(object: fav.key as NSString)
+        let dragItem = UIDragItem(itemProvider: provider)
+        dragItem.localObject = fav
+        return [dragItem]
+    }
+
+    public func collectionView(
+        _ collectionView: UICollectionView,
+        dropSessionDidUpdate session: UIDropSession,
+        withDestinationIndexPath destinationIndexPath: IndexPath?
+    ) -> UICollectionViewDropProposal {
+        guard activeSegment == .favorites, collectionView.hasActiveDrag else {
+            return UICollectionViewDropProposal(operation: .forbidden)
+        }
+        return UICollectionViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
+    }
+
+    public func collectionView(
+        _ collectionView: UICollectionView,
+        performDropWith coordinator: UICollectionViewDropCoordinator
+    ) {
+        guard activeSegment == .favorites,
+              !favoriteItems.isEmpty,
+              let dropItem = coordinator.items.first,
+              let fav = dropItem.dragItem.localObject as? FavoriteItem,
+              let sourceRow = favoriteItems.firstIndex(where: { $0.key == fav.key })
+        else {
+            return
+        }
+
+        let maxDest = max(0, favoriteItems.count - 1)
+        let destRow = min(max(coordinator.destinationIndexPath?.item ?? maxDest, 0), maxDest)
+        let destinationIndexPath = IndexPath(item: destRow, section: 0)
+        guard sourceRow != destRow else {
+            coordinator.drop(dropItem.dragItem, toItemAt: destinationIndexPath)
+            return
+        }
+
+        var updated = favoriteItems
+        let moved = updated.remove(at: sourceRow)
+        updated.insert(moved, at: destRow)
+        favoriteItems = updated
+
+        persistReorderedFavorites(updated)
+        let refreshed = fetchCurrentFavorites()
+        if !refreshed.isEmpty {
+            favoriteItems = refreshed
+        }
+
+        var snapshot = NSDiffableDataSourceSnapshot<Int, HubItem>()
+        snapshot.appendSections([0])
+        snapshot.appendItems(favoriteItems.map { .favorite($0) }, toSection: 0)
+        dataSource.apply(snapshot, animatingDifferences: true)
+        coordinator.drop(dropItem.dragItem, toItemAt: destinationIndexPath)
+        MarcoHaptics.selection()
+    }
+
+    // MARK: - Watch History Undo Delete & Clear All
+
+    private func finalizePendingHistoryDeleteIfNeeded() {
+        guard pendingJournalPrune.take() else { return }
+        store.storage.pruneViewingJournal()
     }
 
     private func deleteHistoryWithUndo(_ hist: WatchHistoryItem) {
-        lastDeletedHistory = hist
-        store.storage.removeWatchHistory(site: hist.site, id: hist.id)
-        if store.isPrivacySpaceUnlocked {
+        finalizePendingHistoryDeleteIfNeeded()
+        let wasPrivate = store.isPrivacySpaceUnlocked
+        lastDeletedHistory = (hist, wasPrivate)
+        pendingJournalPrune.set(!wasPrivate)
+        store.storage.removeWatchHistory(site: hist.site, id: hist.id, pruneViewingJournal: false)
+        if wasPrivate {
             NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
         } else {
             store.notifyMutatedPublicData()
@@ -1768,19 +2126,22 @@ public final class WatchHistoryListViewController: UIViewController,
         undoToastLabel.text = "已删除《\(title)》观看记录"
         undoToastGlass.isHidden = false
         undoToastGlass.transform = CGAffineTransform(translationX: 0, y: 14)
-        UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+        MarcoMotion.animateSpring(duration: 0.32, dampingRatio: 0.84) {
             self.undoToastGlass.alpha = 1
             self.undoToastGlass.transform = .identity
         }
-        undoHideTask = Task { [weak self] in
+        undoHideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            guard !Task.isCancelled else { return }
-            self?.hideUndoToast()
+            guard !Task.isCancelled, let self = self else { return }
+            self.finalizePendingHistoryDeleteIfNeeded()
+            self.lastDeletedHistory = nil
+            self.hideUndoToast()
         }
     }
 
     private func hideUndoToast() {
         undoHideTask?.cancel()
+        guard !undoToastGlass.isHidden else { return }
         UIView.animate(
             withDuration: 0.20,
             animations: {
@@ -1795,12 +2156,20 @@ public final class WatchHistoryListViewController: UIViewController,
     }
 
     @objc private func handleUndoDelete() {
-        guard let item = lastDeletedHistory else { return }
+        guard let pending = lastDeletedHistory,
+              pending.wasPrivate == store.isPrivacySpaceUnlocked
+        else {
+            finalizePendingHistoryDeleteIfNeeded()
+            lastDeletedHistory = nil
+            hideUndoToast()
+            return
+        }
         MarcoHaptics.success()
+        pendingJournalPrune.set(false)
         lastDeletedHistory = nil
         hideUndoToast()
-        store.storage.upsertWatchHistory(item)
-        if store.isPrivacySpaceUnlocked {
+        store.storage.upsertWatchHistory(pending.item)
+        if pending.wasPrivate {
             NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
         } else {
             store.notifyMutatedPublicData()
@@ -1809,13 +2178,16 @@ public final class WatchHistoryListViewController: UIViewController,
 
     @objc private func confirmClearAll() {
         let alert = UIAlertController(
-            title: "清空观影记录",
+            title: "清空观看历史",
             message: "确认清空所有观看记录与续播进度？此操作不可撤销。",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
             guard let self = self else { return }
+            self.pendingJournalPrune.set(false)
+            self.lastDeletedHistory = nil
+            self.hideUndoToast()
             self.store.storage.clearWatchHistory()
             if self.store.isPrivacySpaceUnlocked {
                 NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
@@ -1824,6 +2196,28 @@ public final class WatchHistoryListViewController: UIViewController,
             }
         })
         present(alert, animated: true)
+    }
+}
+
+public final class FavoritesCollectionViewController: FavoritesHistoryHubViewController {
+    public init(store: AppStateStore = .shared) {
+        super.init(store: store, initialSegment: .favorites)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+public final class WatchHistoryListViewController: FavoritesHistoryHubViewController {
+    public init(store: AppStateStore = .shared) {
+        super.init(store: store, initialSegment: .history)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 }
 
@@ -2143,6 +2537,13 @@ public final class DownloadsManagerViewController: UIViewController, UICollectio
 private final class MineProfileCardCell: UITableViewCell {
     static let reuseIdentifier = "MineProfileCardCell"
 
+    enum StatTarget: Int {
+        case favorites = 0
+        case history = 1
+        case mediaLibraries = 2
+    }
+
+    private let ambientGlowLayer = CAGradientLayer()
     private let avatarButton = UIButton(type: .custom)
     private let avatarImageView = UIImageView()
     private let cameraBadge = UIView()
@@ -2154,15 +2555,25 @@ private final class MineProfileCardCell: UITableViewCell {
     private let greetingLabel = UILabel()
     private let nicknameLabel = UILabel()
     private let bioLabel = UILabel()
-    private let chevronView = UIImageView()
+    private let editPillView = UIView()
+    private let editPillLabel = UILabel()
 
-    private let statsPillView = UIView()
-    private let statsColumnsStack = UIStackView()
-    private let favoritesCountLabel = UILabel()
-    private let historyCountLabel = UILabel()
-    private let mediaCountLabel = UILabel()
+    private let statsRowStack = UIStackView()
+    private let favoritesRollingView = MarcoRollingNumberView(
+        font: MarcoTypography.monospacedDigits(size: 17, weight: .bold, textStyle: .headline),
+        textColor: MarcoColors.primaryText
+    )
+    private let historyRollingView = MarcoRollingNumberView(
+        font: MarcoTypography.monospacedDigits(size: 17, weight: .bold, textStyle: .headline),
+        textColor: MarcoColors.primaryText
+    )
+    private let mediaRollingView = MarcoRollingNumberView(
+        font: MarcoTypography.monospacedDigits(size: 17, weight: .bold, textStyle: .headline),
+        textColor: MarcoColors.primaryText
+    )
 
     var onAvatarTapped: (() -> Void)?
+    var onStatTapped: ((StatTarget) -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -2174,48 +2585,101 @@ private final class MineProfileCardCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func makeStatColumn(countLabel: UILabel, caption: String) -> UIStackView {
-        countLabel.font = MarcoTypography.monospacedDigits(size: 17, weight: .bold, textStyle: .headline)
-        countLabel.textColor = MarcoColors.primaryText
-        countLabel.textAlignment = .center
-        countLabel.numberOfLines = 1
-        countLabel.text = "0"
+    private func makeStatCapsule(
+        rollingView: MarcoRollingNumberView,
+        caption: String,
+        target: StatTarget,
+        accessibilityId: String
+    ) -> UIControl {
+        let capsule = UIControl()
+        capsule.translatesAutoresizingMaskIntoConstraints = false
+        capsule.backgroundColor = MarcoColors.subtleFill
+        capsule.applyContinuousCorners(12)
+        capsule.tag = target.rawValue
+        capsule.accessibilityIdentifier = accessibilityId
+        capsule.addTarget(self, action: #selector(handleStatTouchDown(_:)), for: [.touchDown, .touchDragEnter])
+        capsule.addTarget(self, action: #selector(handleStatTouchUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+        capsule.addTarget(self, action: #selector(handleStatTapped(_:)), for: .touchUpInside)
+
+        rollingView.translatesAutoresizingMaskIntoConstraints = false
+        rollingView.isUserInteractionEnabled = false
+        rollingView.setValue(0, suffix: "", animated: false)
 
         let captionLabel = UILabel()
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionLabel.isUserInteractionEnabled = false
         captionLabel.font = UIFont.systemFont(ofSize: 11, weight: .medium)
         captionLabel.textColor = MarcoColors.secondaryText
         captionLabel.textAlignment = .center
         captionLabel.numberOfLines = 1
         captionLabel.text = caption
 
-        let col = UIStackView(arrangedSubviews: [countLabel, captionLabel])
+        let col = UIStackView(arrangedSubviews: [rollingView, captionLabel])
         col.translatesAutoresizingMaskIntoConstraints = false
+        col.isUserInteractionEnabled = false
         col.axis = .vertical
         col.spacing = 2
         col.alignment = .center
-        return col
-    }
+        capsule.addSubview(col)
 
-    private func makeStatDivider() -> UIView {
-        let divider = UIView()
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.backgroundColor = MarcoColors.separator
+        let minH = capsule.heightAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        minH.priority = UILayoutPriority(999)
+        let prefH = capsule.heightAnchor.constraint(equalToConstant: 56)
+        prefH.priority = .defaultHigh
+        let colTop = col.topAnchor.constraint(greaterThanOrEqualTo: capsule.topAnchor, constant: 6)
+        colTop.priority = UILayoutPriority(999)
+        let colBottom = col.bottomAnchor.constraint(lessThanOrEqualTo: capsule.bottomAnchor, constant: -6)
+        colBottom.priority = UILayoutPriority(999)
+        let colLead = col.leadingAnchor.constraint(greaterThanOrEqualTo: capsule.leadingAnchor, constant: 6)
+        colLead.priority = UILayoutPriority(999)
+        let colTrail = col.trailingAnchor.constraint(lessThanOrEqualTo: capsule.trailingAnchor, constant: -6)
+        colTrail.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
-            divider.widthAnchor.constraint(equalToConstant: 0.5),
-            divider.heightAnchor.constraint(equalToConstant: 26),
+            minH,
+            prefH,
+            colTop,
+            colBottom,
+            col.centerXAnchor.constraint(equalTo: capsule.centerXAnchor),
+            col.centerYAnchor.constraint(equalTo: capsule.centerYAnchor),
+            colLead,
+            colTrail,
         ])
-        return divider
+        return capsule
     }
 
-    private func refreshDynamicBorderColors() {
+    private func refreshDynamicColors() {
         cameraBadge.layer.borderColor = MarcoColors.cardSurface.resolvedColor(with: traitCollection).cgColor
         avatarImageView.applyHairlineBorder(color: MarcoColors.hairlineBorder.resolvedColor(with: traitCollection))
+        let accent = MarcoColors.accentTint.resolvedColor(with: traitCollection)
+        ambientGlowLayer.colors = [
+            accent.withAlphaComponent(traitCollection.userInterfaceStyle == .dark ? 0.16 : 0.10).cgColor,
+            accent.withAlphaComponent(0.0).cgColor,
+        ]
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ambientGlowLayer.frame = CGRect(
+            x: max(0, contentView.bounds.width * 0.35),
+            y: 0,
+            width: contentView.bounds.width * 0.65,
+            height: min(contentView.bounds.height, 128)
+        )
+        CATransaction.commit()
     }
 
     private func setup() {
         backgroundColor = MarcoColors.cardSurface
         selectionStyle = .default
+        clipsToBounds = true
         accessibilityIdentifier = "marco.mine.profile_card"
+
+        ambientGlowLayer.startPoint = CGPoint(x: 1.0, y: 0.0)
+        ambientGlowLayer.endPoint = CGPoint(x: 0.1, y: 1.0)
+        contentView.layer.insertSublayer(ambientGlowLayer, at: 0)
 
         avatarButton.translatesAutoresizingMaskIntoConstraints = false
         avatarButton.accessibilityIdentifier = "marco.mine.avatar_button"
@@ -2226,7 +2690,7 @@ private final class MineProfileCardCell: UITableViewCell {
 
         avatarImageView.translatesAutoresizingMaskIntoConstraints = false
         avatarImageView.contentMode = .scaleAspectFill
-        avatarImageView.layer.cornerRadius = 33
+        avatarImageView.layer.cornerRadius = 34
         avatarImageView.layer.cornerCurve = .continuous
         avatarImageView.clipsToBounds = true
         avatarImageView.isUserInteractionEnabled = false
@@ -2276,7 +2740,7 @@ private final class MineProfileCardCell: UITableViewCell {
         greetingRow.addArrangedSubview(greetingLabel)
 
         nicknameLabel.font = UIFontMetrics(forTextStyle: .title3).scaledFont(
-            for: .systemFont(ofSize: 20, weight: .bold),
+            for: .systemFont(ofSize: 20.5, weight: .bold),
             maximumPointSize: 26
         )
         nicknameLabel.adjustsFontForContentSizeCategory = true
@@ -2298,42 +2762,57 @@ private final class MineProfileCardCell: UITableViewCell {
         textStack.addArrangedSubview(nicknameLabel)
         textStack.addArrangedSubview(bioLabel)
 
-        chevronView.translatesAutoresizingMaskIntoConstraints = false
-        chevronView.image = MarcoSymbols.image("chevron.right", pointSize: 13, weight: .semibold, hierarchicalColor: MarcoColors.tertiaryText)
-        chevronView.contentMode = .scaleAspectFit
-        contentView.addSubview(chevronView)
+        editPillView.translatesAutoresizingMaskIntoConstraints = false
+        editPillView.backgroundColor = MarcoColors.subtleFill
+        editPillView.applyContinuousCorners(12)
+        editPillView.isUserInteractionEnabled = false
+        contentView.addSubview(editPillView)
 
-        statsPillView.translatesAutoresizingMaskIntoConstraints = false
-        statsPillView.backgroundColor = MarcoColors.subtleFill
-        statsPillView.applyContinuousCorners(12)
-        contentView.addSubview(statsPillView)
+        editPillLabel.translatesAutoresizingMaskIntoConstraints = false
+        editPillLabel.text = "编辑"
+        editPillLabel.font = UIFont.systemFont(ofSize: 11.5, weight: .semibold)
+        editPillLabel.textColor = MarcoColors.secondaryText
+        editPillView.addSubview(editPillLabel)
 
-        let favCol = makeStatColumn(countLabel: favoritesCountLabel, caption: "收藏")
-        let histCol = makeStatColumn(countLabel: historyCountLabel, caption: "观影记录")
-        let mediaCol = makeStatColumn(countLabel: mediaCountLabel, caption: "媒体库")
-        let div1 = makeStatDivider()
-        let div2 = makeStatDivider()
+        let favCapsule = makeStatCapsule(
+            rollingView: favoritesRollingView,
+            caption: "收藏片单",
+            target: .favorites,
+            accessibilityId: "marco.mine.stat.favorites"
+        )
+        let histCapsule = makeStatCapsule(
+            rollingView: historyRollingView,
+            caption: "观看历史",
+            target: .history,
+            accessibilityId: "marco.mine.stat.history"
+        )
+        let mediaCapsule = makeStatCapsule(
+            rollingView: mediaRollingView,
+            caption: "媒体资源",
+            target: .mediaLibraries,
+            accessibilityId: "marco.mine.stat.media"
+        )
 
-        statsColumnsStack.translatesAutoresizingMaskIntoConstraints = false
-        statsColumnsStack.axis = .horizontal
-        statsColumnsStack.spacing = 0
-        statsColumnsStack.alignment = .center
-        statsColumnsStack.distribution = .fill
-        statsColumnsStack.addArrangedSubview(favCol)
-        statsColumnsStack.addArrangedSubview(div1)
-        statsColumnsStack.addArrangedSubview(histCol)
-        statsColumnsStack.addArrangedSubview(div2)
-        statsColumnsStack.addArrangedSubview(mediaCol)
-        statsPillView.addSubview(statsColumnsStack)
+        statsRowStack.translatesAutoresizingMaskIntoConstraints = false
+        statsRowStack.axis = .horizontal
+        statsRowStack.spacing = 8
+        statsRowStack.distribution = .fillEqually
+        statsRowStack.addArrangedSubview(favCapsule)
+        statsRowStack.addArrangedSubview(histCapsule)
+        statsRowStack.addArrangedSubview(mediaCapsule)
+        contentView.addSubview(statsRowStack)
 
         let textCenterY = textStack.centerYAnchor.constraint(equalTo: avatarButton.centerYAnchor)
         textCenterY.priority = .defaultHigh
 
+        let statsBottom = statsRowStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -15)
+        statsBottom.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
             avatarButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
             avatarButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            avatarButton.widthAnchor.constraint(equalToConstant: 66),
-            avatarButton.heightAnchor.constraint(equalToConstant: 66),
+            avatarButton.widthAnchor.constraint(equalToConstant: 68),
+            avatarButton.heightAnchor.constraint(equalToConstant: 68),
 
             avatarImageView.topAnchor.constraint(equalTo: avatarButton.topAnchor),
             avatarImageView.leadingAnchor.constraint(equalTo: avatarButton.leadingAnchor),
@@ -2348,45 +2827,39 @@ private final class MineProfileCardCell: UITableViewCell {
             cameraIcon.centerXAnchor.constraint(equalTo: cameraBadge.centerXAnchor),
             cameraIcon.centerYAnchor.constraint(equalTo: cameraBadge.centerYAnchor),
 
-            chevronView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
-            chevronView.centerYAnchor.constraint(equalTo: avatarButton.centerYAnchor),
-            chevronView.widthAnchor.constraint(equalToConstant: 12),
-            chevronView.heightAnchor.constraint(equalToConstant: 12),
+            editPillView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            editPillView.centerYAnchor.constraint(equalTo: avatarButton.centerYAnchor),
+            editPillView.heightAnchor.constraint(equalToConstant: 24),
+
+            editPillLabel.leadingAnchor.constraint(equalTo: editPillView.leadingAnchor, constant: 10),
+            editPillLabel.trailingAnchor.constraint(equalTo: editPillView.trailingAnchor, constant: -10),
+            editPillLabel.centerYAnchor.constraint(equalTo: editPillView.centerYAnchor),
 
             greetingIconView.widthAnchor.constraint(equalToConstant: 13),
             greetingIconView.heightAnchor.constraint(equalToConstant: 13),
 
             textStack.leadingAnchor.constraint(equalTo: avatarButton.trailingAnchor, constant: 14),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: chevronView.leadingAnchor, constant: -10),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: editPillView.leadingAnchor, constant: -10),
             textStack.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 14),
             textCenterY,
 
-            statsPillView.topAnchor.constraint(greaterThanOrEqualTo: avatarButton.bottomAnchor, constant: 14),
-            statsPillView.topAnchor.constraint(greaterThanOrEqualTo: textStack.bottomAnchor, constant: 14),
-            statsPillView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            statsPillView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            statsPillView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -14),
-            statsPillView.heightAnchor.constraint(greaterThanOrEqualToConstant: 54),
-
-            statsColumnsStack.topAnchor.constraint(equalTo: statsPillView.topAnchor, constant: 10),
-            statsColumnsStack.bottomAnchor.constraint(equalTo: statsPillView.bottomAnchor, constant: -10),
-            statsColumnsStack.leadingAnchor.constraint(equalTo: statsPillView.leadingAnchor, constant: 6),
-            statsColumnsStack.trailingAnchor.constraint(equalTo: statsPillView.trailingAnchor, constant: -6),
-
-            histCol.widthAnchor.constraint(equalTo: favCol.widthAnchor),
-            mediaCol.widthAnchor.constraint(equalTo: favCol.widthAnchor),
+            statsRowStack.topAnchor.constraint(greaterThanOrEqualTo: avatarButton.bottomAnchor, constant: 14),
+            statsRowStack.topAnchor.constraint(greaterThanOrEqualTo: textStack.bottomAnchor, constant: 14),
+            statsRowStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            statsRowStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            statsBottom,
         ])
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        refreshDynamicBorderColors()
+        refreshDynamicColors()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
-            refreshDynamicBorderColors()
+            refreshDynamicColors()
         }
     }
 
@@ -2408,14 +2881,34 @@ private final class MineProfileCardCell: UITableViewCell {
         greetingLabel.text = greeting.title
         nicknameLabel.text = profile.nickname
         bioLabel.text = UserProfile.isDefaultBio(profile.bio) ? greeting.subtitle : profile.bio
-        favoritesCountLabel.text = "\(favoritesCount)"
-        historyCountLabel.text = "\(historyCount)"
-        mediaCountLabel.text = "\(mediaLibraryCount)"
+
+        let shouldRoll = window != nil
+        favoritesRollingView.setValue(favoritesCount, suffix: "", animated: shouldRoll)
+        historyRollingView.setValue(historyCount, suffix: "", animated: shouldRoll)
+        mediaRollingView.setValue(mediaLibraryCount, suffix: "", animated: shouldRoll)
     }
 
     @objc private func handleAvatarTap() {
         MarcoHaptics.selection()
         onAvatarTapped?()
+    }
+
+    @objc private func handleStatTouchDown(_ sender: UIControl) {
+        MarcoMotion.animateSpring(duration: 0.22, dampingRatio: 0.80) {
+            sender.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+        }
+    }
+
+    @objc private func handleStatTouchUp(_ sender: UIControl) {
+        MarcoMotion.animateSpring(duration: 0.30, dampingRatio: 0.76) {
+            sender.transform = .identity
+        }
+    }
+
+    @objc private func handleStatTapped(_ sender: UIControl) {
+        guard let target = StatTarget(rawValue: sender.tag) else { return }
+        MarcoHaptics.selection()
+        onStatTapped?(target)
     }
 }
 
@@ -2997,7 +3490,7 @@ private final class MineRecentWatchStripCell: UITableViewCell, UICollectionViewD
     static let reuseIdentifier = "MineRecentWatchStripCell"
 
     private let headerLabel = UILabel()
-    private let hintLabel = UILabel()
+    private let viewAllButton = UIButton(type: .system)
     private var collectionView: UICollectionView!
 
     private var items: [WatchHistoryItem] = []
@@ -3005,6 +3498,7 @@ private final class MineRecentWatchStripCell: UITableViewCell, UICollectionViewD
     private var headersProvider: ((String) -> [String: String])?
     private var isPrivateProvider: ((String) -> Bool)?
     var onSelectHistory: ((WatchHistoryItem, UIView?) -> Void)?
+    var onViewAllTapped: (() -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -3022,16 +3516,17 @@ private final class MineRecentWatchStripCell: UITableViewCell, UICollectionViewD
         accessibilityIdentifier = "marco.mine.recent_watch_strip"
 
         headerLabel.translatesAutoresizingMaskIntoConstraints = false
-        headerLabel.text = "最近观看"
+        headerLabel.text = "继续观看"
         headerLabel.font = MarcoTypography.cardTitle
         headerLabel.textColor = MarcoColors.primaryText
         contentView.addSubview(headerLabel)
 
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintLabel.text = "轻点续播"
-        hintLabel.font = MarcoTypography.caption
-        hintLabel.textColor = MarcoColors.tertiaryText
-        contentView.addSubview(hintLabel)
+        viewAllButton.translatesAutoresizingMaskIntoConstraints = false
+        viewAllButton.setTitle("全部记录 ›", for: .normal)
+        viewAllButton.titleLabel?.font = MarcoTypography.captionSemibold
+        viewAllButton.setTitleColor(MarcoColors.accentTint, for: .normal)
+        viewAllButton.addTarget(self, action: #selector(handleViewAllTap), for: .touchUpInside)
+        contentView.addSubview(viewAllButton)
 
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .horizontal
@@ -3048,19 +3543,27 @@ private final class MineRecentWatchStripCell: UITableViewCell, UICollectionViewD
         collectionView.register(RecentWatchMiniCardCell.self, forCellWithReuseIdentifier: RecentWatchMiniCardCell.reuseIdentifier)
         contentView.addSubview(collectionView)
 
+        let cvBottom = collectionView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10)
+        cvBottom.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
             headerLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
             headerLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
 
-            hintLabel.centerYAnchor.constraint(equalTo: headerLabel.centerYAnchor),
-            hintLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            viewAllButton.centerYAnchor.constraint(equalTo: headerLabel.centerYAnchor),
+            viewAllButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
 
             collectionView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 10),
             collectionView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             collectionView.heightAnchor.constraint(equalToConstant: 108),
-            collectionView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10),
+            cvBottom,
         ])
+    }
+
+    @objc private func handleViewAllTap() {
+        MarcoHaptics.selection()
+        onViewAllTapped?()
     }
 
     private static func makeItemsSignature(_ items: [WatchHistoryItem]) -> String {
@@ -3113,6 +3616,341 @@ private final class MineRecentWatchStripCell: UITableViewCell, UICollectionViewD
         MarcoHaptics.selection()
         let cell = collectionView.cellForItem(at: indexPath) as? RecentWatchMiniCardCell
         onSelectHistory?(items[indexPath.item], cell?.zoomSourceView)
+    }
+}
+
+private final class MineBentoTileControl: UIControl {
+    let iconBadge = MarcoGradientSquircleView(cornerRadius: 10, iconSize: 20)
+    let badgePill = UIView()
+    let badgeLabel = UILabel()
+    let titleLabel = UILabel()
+    let subtitleLabel = UILabel()
+    let chevronView = UIImageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        backgroundColor = MarcoColors.cardSurface
+        applyContinuousCorners(MarcoRadii.card)
+        applyHairlineBorder()
+
+        iconBadge.translatesAutoresizingMaskIntoConstraints = false
+        iconBadge.isUserInteractionEnabled = false
+        addSubview(iconBadge)
+
+        badgePill.translatesAutoresizingMaskIntoConstraints = false
+        badgePill.backgroundColor = MarcoColors.subtleFill
+        badgePill.applyContinuousCorners(10)
+        badgePill.isUserInteractionEnabled = false
+        addSubview(badgePill)
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = MarcoTypography.monospacedDigits(size: 11.5, weight: .semibold, textStyle: .caption2)
+        badgeLabel.textColor = MarcoColors.secondaryText
+        badgeLabel.numberOfLines = 1
+        badgeLabel.adjustsFontSizeToFitWidth = true
+        badgeLabel.minimumScaleFactor = 0.75
+        badgePill.addSubview(badgeLabel)
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.image = MarcoSymbols.image("chevron.right", pointSize: 11, weight: .semibold, hierarchicalColor: MarcoColors.tertiaryText)
+        chevronView.contentMode = .scaleAspectFit
+        chevronView.isUserInteractionEnabled = false
+        addSubview(chevronView)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = UIFont.systemFont(ofSize: 16, weight: .bold)
+        titleLabel.textColor = MarcoColors.primaryText
+        titleLabel.numberOfLines = 1
+        titleLabel.isUserInteractionEnabled = false
+        addSubview(titleLabel)
+
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = UIFont.systemFont(ofSize: 12, weight: .medium)
+        subtitleLabel.textColor = MarcoColors.secondaryText
+        subtitleLabel.numberOfLines = 2
+        subtitleLabel.isUserInteractionEnabled = false
+        addSubview(subtitleLabel)
+
+        addTarget(self, action: #selector(handlePressDown), for: [.touchDown, .touchDragEnter])
+        addTarget(self, action: #selector(handlePressUp), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+
+        let tileMinH = heightAnchor.constraint(greaterThanOrEqualToConstant: 112)
+        tileMinH.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            tileMinH,
+
+            iconBadge.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            iconBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            iconBadge.widthAnchor.constraint(equalToConstant: 38),
+            iconBadge.heightAnchor.constraint(equalToConstant: 38),
+
+            chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
+            chevronView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 12),
+
+            badgePill.trailingAnchor.constraint(equalTo: chevronView.leadingAnchor, constant: -6),
+            badgePill.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+            badgePill.leadingAnchor.constraint(greaterThanOrEqualTo: iconBadge.trailingAnchor, constant: 8),
+            badgePill.heightAnchor.constraint(equalToConstant: 21),
+
+            badgeLabel.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 8),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -8),
+            badgeLabel.centerYAnchor.constraint(equalTo: badgePill.centerYAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: iconBadge.bottomAnchor, constant: 13),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
+            subtitleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            subtitleLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -13),
+        ])
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            applyHairlineBorder(color: MarcoColors.hairlineBorder.resolvedColor(with: traitCollection))
+        }
+    }
+
+    @objc private func handlePressDown() {
+        MarcoMotion.animateSpring(duration: 0.20, dampingRatio: 0.80) {
+            self.transform = CGAffineTransform(scaleX: 0.968, y: 0.968)
+        }
+    }
+
+    @objc private func handlePressUp() {
+        MarcoMotion.animateSpring(duration: 0.30, dampingRatio: 0.76) {
+            self.transform = .identity
+        }
+    }
+}
+
+private final class MineBentoDualCardCell: UITableViewCell {
+    static let reuseIdentifier = "MineBentoDualCardCell"
+
+    private let gridStack = UIStackView()
+    private let hubTile = MineBentoTileControl()
+    private let reportTile = MineBentoTileControl()
+
+    var onOpenHub: (() -> Void)?
+    var onOpenViewingReport: (() -> Void)?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        let clearBg = UIView()
+        clearBg.backgroundColor = .clear
+        backgroundView = clearBg
+        selectedBackgroundView = UIView()
+        selectionStyle = .none
+
+        hubTile.translatesAutoresizingMaskIntoConstraints = false
+        hubTile.accessibilityIdentifier = "marco.mine.bento.library_hub"
+        hubTile.addTarget(self, action: #selector(handleHubTap), for: .touchUpInside)
+
+        reportTile.translatesAutoresizingMaskIntoConstraints = false
+        reportTile.accessibilityIdentifier = "marco.mine.row.viewingYear"
+        reportTile.addTarget(self, action: #selector(handleReportTap), for: .touchUpInside)
+
+        gridStack.translatesAutoresizingMaskIntoConstraints = false
+        gridStack.axis = .horizontal
+        gridStack.spacing = 12
+        gridStack.distribution = .fillEqually
+        gridStack.addArrangedSubview(hubTile)
+        gridStack.addArrangedSubview(reportTile)
+        contentView.addSubview(gridStack)
+
+        let gridBottom = gridStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2)
+        gridBottom.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            gridStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+            gridStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            gridStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            gridBottom,
+        ])
+    }
+
+    func configure(
+        favoritesCount: Int,
+        historyCount: Int,
+        reportBadgeText: String,
+        reportSubtitle: String,
+        isPrivacyMode: Bool
+    ) {
+        let hubImg = MarcoSymbols.image("rectangle.stack.fill", pointSize: 18, weight: .semibold, hierarchicalColor: .white)
+        hubTile.iconBadge.configure(
+            colorStart: UIColor(red: 0.96, green: 0.32, blue: 0.44, alpha: 1.0),
+            colorEnd: UIColor(red: 0.24, green: 0.46, blue: 0.96, alpha: 1.0),
+            image: hubImg,
+            iconSize: 20,
+            cornerRadius: 10
+        )
+        hubTile.titleLabel.text = isPrivacyMode ? "隐私片库" : "收藏与历史"
+        let total = favoritesCount + (isPrivacyMode ? 0 : historyCount)
+        hubTile.badgeLabel.text = "\(total)"
+        hubTile.subtitleLabel.text = isPrivacyMode
+            ? "私密收藏 \(favoritesCount) 部 · 历史零留痕"
+            : "收藏 \(favoritesCount) · 历史 \(historyCount)"
+
+        let reportImg = MarcoSymbols.image("chart.bar.fill", pointSize: 18, weight: .semibold, hierarchicalColor: .white)
+        reportTile.iconBadge.configure(
+            colorStart: UIColor(red: 0.07, green: 0.71, blue: 0.68, alpha: 1.0),
+            colorEnd: UIColor(red: 0.05, green: 0.38, blue: 0.64, alpha: 1.0),
+            image: reportImg,
+            iconSize: 20,
+            cornerRadius: 10
+        )
+        reportTile.titleLabel.text = "观影报告"
+        reportTile.badgeLabel.text = reportBadgeText
+        reportTile.subtitleLabel.text = reportSubtitle
+        reportTile.alpha = isPrivacyMode ? 0.58 : 1.0
+    }
+
+    @objc private func handleHubTap() {
+        MarcoHaptics.selection()
+        onOpenHub?()
+    }
+
+    @objc private func handleReportTap() {
+        MarcoHaptics.selection()
+        onOpenViewingReport?()
+    }
+}
+
+private final class MineAiCuratorCardCell: UITableViewCell {
+    static let reuseIdentifier = "MineAiCuratorCardCell"
+
+    private let iconBadge = MarcoGradientSquircleView(cornerRadius: 10, iconSize: 19)
+    private let textStack = UIStackView()
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+    private let statusPill = UIView()
+    private let statusLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        backgroundColor = MarcoColors.cardSurface
+        accessoryType = .disclosureIndicator
+        accessibilityIdentifier = "marco.mine.bento.ai_curator"
+
+        iconBadge.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(iconBadge)
+
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.axis = .vertical
+        textStack.spacing = 2.5
+        contentView.addSubview(textStack)
+
+        titleLabel.font = MarcoTypography.bodySemibold
+        titleLabel.textColor = MarcoColors.primaryText
+        titleLabel.numberOfLines = 1
+
+        subtitleLabel.font = MarcoTypography.caption
+        subtitleLabel.textColor = MarcoColors.secondaryText
+        subtitleLabel.numberOfLines = 2
+
+        textStack.addArrangedSubview(titleLabel)
+        textStack.addArrangedSubview(subtitleLabel)
+
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.applyContinuousCorners(10)
+        statusPill.setContentHuggingPriority(.required, for: .horizontal)
+        statusPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        contentView.addSubview(statusPill)
+
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = UIFont.systemFont(ofSize: 11, weight: .semibold)
+        statusLabel.numberOfLines = 1
+        statusPill.addSubview(statusLabel)
+
+        let minH = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
+        minH.priority = .defaultHigh
+        let textBottom = textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -10)
+        textBottom.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            minH,
+            iconBadge.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            iconBadge.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            iconBadge.widthAnchor.constraint(equalToConstant: 36),
+            iconBadge.heightAnchor.constraint(equalToConstant: 36),
+
+            statusPill.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            statusPill.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            statusPill.heightAnchor.constraint(equalToConstant: 21),
+
+            statusLabel.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 8),
+            statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -8),
+            statusLabel.centerYAnchor.constraint(equalTo: statusPill.centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: iconBadge.trailingAnchor, constant: 12),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: statusPill.leadingAnchor, constant: -8),
+            textStack.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 10),
+            textBottom,
+            textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+        ])
+    }
+
+    func configure(isUnlocked: Bool, isConfigured: Bool) {
+        let img = MarcoSymbols.image("sparkles", pointSize: 17, weight: .semibold, hierarchicalColor: .white)
+        iconBadge.configure(
+            colorStart: UIColor(red: 0.56, green: 0.32, blue: 0.96, alpha: 1.0),
+            colorEnd: UIColor(red: 0.32, green: 0.22, blue: 0.84, alpha: 1.0),
+            image: img,
+            iconSize: 19,
+            cornerRadius: 10
+        )
+        titleLabel.text = "AI 实验室 · 类型画像与荐片"
+        if isUnlocked && isConfigured {
+            subtitleLabel.text = "总结周/月/季/年观影报告，剖析最爱类型并智能荐片"
+            statusLabel.text = "一键荐片"
+            statusLabel.textColor = UIColor(red: 0.56, green: 0.32, blue: 0.96, alpha: 1.0)
+            statusPill.backgroundColor = UIColor(red: 0.56, green: 0.32, blue: 0.96, alpha: 0.14)
+        } else if isUnlocked {
+            subtitleLabel.text = "接入 AI 模型配置后，即可分析最爱类型并生成专属荐片"
+            statusLabel.text = "配置模型"
+            statusLabel.textColor = MarcoColors.accentTint
+            statusPill.backgroundColor = MarcoColors.accentTint.withAlphaComponent(0.14)
+        } else {
+            subtitleLabel.text = "解锁 AI 实验室并接入配置，开启观影报告深度类型荐片"
+            statusLabel.text = "前往开启"
+            statusLabel.textColor = MarcoColors.secondaryText
+            statusPill.backgroundColor = MarcoColors.subtleFill
+        }
     }
 }
 
@@ -3287,6 +4125,8 @@ private final class MineMediaLibraryRowCell: UITableViewCell {
 
         let minH = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 58)
         minH.priority = .defaultHigh
+        let rowBottom = rowStack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -9)
+        rowBottom.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             minH,
@@ -3304,7 +4144,7 @@ private final class MineMediaLibraryRowCell: UITableViewCell {
             rowStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
             rowStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             rowStack.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 9),
-            rowStack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -9),
+            rowBottom,
         ])
     }
 
@@ -3358,8 +4198,11 @@ private final class MineMediaLibraryRowCell: UITableViewCell {
 public final class LibraryViewController: UIViewController,
     UITableViewDataSource,
     UITableViewDelegate,
+    UITableViewDragDelegate,
+    UITableViewDropDelegate,
     PHPickerViewControllerDelegate {
 
+    private let mediaLibrariesSection = 3
     private let store: AppStateStore
 
     private let inlineHeaderView = MarcoInlinePageHeaderView(title: "我的")
@@ -3392,6 +4235,7 @@ public final class LibraryViewController: UIViewController,
     private var pendingShortcutSegment: Int?
     private var needsDataRefresh = false
     private var hasLoadedInitialData = false
+    private var isPerformingLocalLibraryReorder = false
 
     // MARK: - Testing Hooks
 
@@ -3468,19 +4312,24 @@ public final class LibraryViewController: UIViewController,
     private func applySegmentShortcut(_ index: Int) {
         switch index {
         case 0:
-            pushAssetSubController(FavoritesCollectionViewController(store: store))
+            pushAssetSubController(FavoritesHistoryHubViewController(store: store, initialSegment: .favorites))
         case 1:
-            pushAssetSubController(WatchHistoryListViewController(store: store))
+            pushAssetSubController(FavoritesHistoryHubViewController(store: store, initialSegment: .history))
         case 2:
             pushAssetSubController(DownloadsManagerViewController(store: store))
         case 3:
             navigationController?.popToViewController(self, animated: false)
-            if tableView.numberOfSections > 2, tableView.numberOfRows(inSection: 2) > 0 {
-                tableView.scrollToRow(at: IndexPath(row: 0, section: 2), at: .top, animated: true)
-            }
+            scrollToPersonalMediaLibrariesSection()
         default:
             break
         }
+    }
+
+    private func scrollToPersonalMediaLibrariesSection() {
+        guard tableView.numberOfSections > mediaLibrariesSection,
+              tableView.numberOfRows(inSection: mediaLibrariesSection) > 0
+        else { return }
+        tableView.scrollToRow(at: IndexPath(row: 0, section: mediaLibrariesSection), at: .top, animated: true)
     }
 
     private func pushAssetSubController(_ controller: UIViewController) {
@@ -3579,7 +4428,12 @@ public final class LibraryViewController: UIViewController,
         tableView.verticalScrollIndicatorInsets.bottom = 32
         tableView.dataSource = self
         tableView.delegate = self
+        tableView.dragInteractionEnabled = true
+        tableView.dragDelegate = self
+        tableView.dropDelegate = self
         tableView.register(MineProfileCardCell.self, forCellReuseIdentifier: MineProfileCardCell.reuseIdentifier)
+        tableView.register(MineBentoDualCardCell.self, forCellReuseIdentifier: MineBentoDualCardCell.reuseIdentifier)
+        tableView.register(MineAiCuratorCardCell.self, forCellReuseIdentifier: MineAiCuratorCardCell.reuseIdentifier)
         tableView.register(MineRecentWatchStripCell.self, forCellReuseIdentifier: MineRecentWatchStripCell.reuseIdentifier)
         tableView.register(MineAssetRowCell.self, forCellReuseIdentifier: MineAssetRowCell.reuseIdentifier)
         tableView.register(MineMediaLibraryRowCell.self, forCellReuseIdentifier: MineMediaLibraryRowCell.reuseIdentifier)
@@ -3804,6 +4658,7 @@ public final class LibraryViewController: UIViewController,
     }
 
     @objc private func handleStateChanged() {
+        if isPerformingLocalLibraryReorder { return }
         if viewIfLoaded?.window == nil {
             needsDataRefresh = true
             return
@@ -3818,7 +4673,7 @@ public final class LibraryViewController: UIViewController,
 
     private func reloadAllData() {
         refreshMountedLibrariesSync()
-        recentWatchHistory = store.visibleWatchHistory()
+        recentWatchHistory = store.isPrivacySpaceUnlocked ? [] : store.visibleWatchHistory()
 
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode {
@@ -3836,7 +4691,7 @@ public final class LibraryViewController: UIViewController,
             return
         }
 
-        favoritesCount = store.storage.favorites().filter { !store.config.isPrivateSiteKey($0.site) }.count
+        favoritesCount = store.storage.visiblePublicFavorites(for: store.config).count
         downloadsCount = store.storage.downloadTasks().filter { !DownloadManager.isTaskPrivate($0) }.count
         tableView.reloadData()
 
@@ -3878,11 +4733,11 @@ public final class LibraryViewController: UIViewController,
 
     private func reloadDownloadsRowIfVisible() {
         guard isViewLoaded else { return }
-        let downloadsRow = showsRecentWatchRow ? 3 : 2
-        if tableView.numberOfSections > 1,
-           downloadsRow < tableView.numberOfRows(inSection: 1)
+        if let downloadsRow = centerRows.firstIndex(of: .downloads),
+           tableView.numberOfSections > 2,
+           downloadsRow < tableView.numberOfRows(inSection: 2)
         {
-            tableView.reloadRows(at: [IndexPath(row: downloadsRow, section: 1)], with: .none)
+            tableView.reloadRows(at: [IndexPath(row: downloadsRow, section: 2)], with: .none)
         } else {
             tableView.reloadData()
         }
@@ -4029,12 +4884,7 @@ public final class LibraryViewController: UIViewController,
     }
 
     private func openRecentWatch(_ hist: WatchHistoryItem, sourceView: UIView?) {
-        let site = store.storage.resolveSite(matching: hist.site, in: store.visibleAvailableSites())
-            ?? AppStateStore.makeSyntheticPlaybackSite(
-                key: hist.site,
-                name: "续播片源",
-                isPrivate: store.isPrivacySpaceUnlocked
-            )
+        let site = store.resolveSiteForWatchHistory(hist)
         var video = CmsVideo(id: hist.id, title: hist.title, poster: hist.poster)
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode,
@@ -4050,6 +4900,56 @@ public final class LibraryViewController: UIViewController,
             autoResumeHistory: hist
         )
         MarcoZoomTransitionHelper.push(detail, on: navigationController, from: { [weak sourceView] in sourceView })
+    }
+
+    private func openViewingReportFromMine(autoRunAi: Bool = false) {
+        guard !store.isPrivacySpaceUnlocked else {
+            showAlert(title: "隐私空间已隔离", message: "隐私模式下不保留公开观影记录与外部 AI 分析。")
+            return
+        }
+        if store.isSimulatorDemoMode {
+            let vc = ViewingYearViewController(store: store, initialGranularity: .month, autoRunAiAnalysis: false)
+            navigationController?.pushViewController(vc, animated: true)
+            return
+        }
+        let vc = ViewingYearViewController(
+            store: store,
+            initialGranularity: .month,
+            autoRunAiAnalysis: autoRunAi
+        )
+        navigationController?.pushViewController(vc, animated: true)
+    }
+
+    private func openAiCuratorFromMine() {
+        guard !store.isPrivacySpaceUnlocked else { return }
+        if store.isAiLabUnlocked && store.hasUsableAiCredentials() {
+            openViewingReportFromMine(autoRunAi: true)
+        } else if store.isAiLabUnlocked {
+            let cfgVC = AiConfigurationSubpageViewController(store: store)
+            navigationController?.pushViewController(cfgVC, animated: true)
+        } else {
+            let aiLabVC = AiLabSettingsViewController(store: store)
+            navigationController?.pushViewController(aiLabVC, animated: true)
+        }
+    }
+
+    private func makeViewingReportTileSummary() -> (badge: String, subtitle: String) {
+        if store.isPrivacySpaceUnlocked {
+            return ("已隔离", "隐私空间不记录观影报告")
+        }
+        if store.isSimulatorDemoMode {
+            return ("周·月·季·年", "多维观影统计与 AI 类型荐片")
+        }
+        let currentMonth = ViewingPeriodKey.current(for: .month)
+        let rpt = store.storage.visibleViewingJournal(for: store.config).report(for: currentMonth)
+        if rpt.total >= 60_000 {
+            let mins = rpt.total / 60_000
+            let durationText = mins >= 60
+                ? String(format: "%.1f 小时", Double(mins) / 60.0)
+                : "\(mins) 分钟"
+            return ("周·月·季·年", "本月 \(rpt.workCount) 部 · \(durationText)")
+        }
+        return ("周·月·季·年", "周 / 月 / 季 / 年多维统计与荐片")
     }
 
     private func removeMountedEntry(_ entry: MountedMediaLibraryEntry) {
@@ -4151,30 +5051,45 @@ public final class LibraryViewController: UIViewController,
         pop.permittedArrowDirections = [.up, .down]
     }
 
-    // MARK: - UITableViewDataSource
+    // MARK: - UITableViewDataSource (4-Section Bento Layout)
 
-    private var showsRecentWatchRow: Bool {
-        !recentWatchHistory.isEmpty
+    private enum MineCenterRow: Equatable {
+        case recentWatch
+        case aiCurator
+        case downloads
+    }
+
+    private var centerRows: [MineCenterRow] {
+        var rows: [MineCenterRow] = []
+        if !recentWatchHistory.isEmpty {
+            rows.append(.recentWatch)
+        }
+        if !store.isPrivacySpaceUnlocked {
+            rows.append(.aiCurator)
+        }
+        rows.append(.downloads)
+        return rows
     }
 
     public func numberOfSections(in tableView: UITableView) -> Int {
-        3
+        4
     }
 
     public func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
         case 0: return nil
-        case 1: return "观影资产"
-        case 2: return "个人媒体资源库"
+        case 1: return "观影中心"
+        case 2: return "续播与智能策展"
+        case 3: return "个人媒体资源库"
         default: return nil
         }
     }
 
     public func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        if section == 2 {
+        if section == mediaLibrariesSection {
             return mountedMediaEntries.isEmpty
                 ? "暂未挂载个人媒体库或已授权网盘，轻点「添加个人资源库」立即直连 Emby、Jellyfin、Plex、WebDAV、SMB、AList 或 11 大网盘。"
-                : "左滑已添加的媒体服务器条目可快速测速连通性、编辑参数或移除。"
+                : "长按拖拽可自由排序个人资源库；左滑条目可快速测速连通性、编辑参数或移除。"
         }
         return nil
     }
@@ -4184,9 +5099,10 @@ public final class LibraryViewController: UIViewController,
         case 0:
             return 1
         case 1:
-            let showReport = !store.isPrivacySpaceUnlocked && !store.isSimulatorDemoMode
-            return (showsRecentWatchRow ? 4 : 3) + (showReport ? 1 : 0)
+            return 1
         case 2:
+            return centerRows.count
+        case 3:
             return mountedMediaEntries.count + 1
         default:
             return 0
@@ -4202,7 +5118,7 @@ public final class LibraryViewController: UIViewController,
             ) as! MineProfileCardCell
             let profile = store.storage.userProfile()
             let greeting = UserProfile.timeOfDayGreeting(isPrivate: store.isPrivacySpaceUnlocked)
-            let avatarImg = MineAvatarArtworkRenderer.loadDisplayAvatar(for: profile, storage: store.storage, pointSize: 66)
+            let avatarImg = MineAvatarArtworkRenderer.loadDisplayAvatar(for: profile, storage: store.storage, pointSize: 68)
             cell.configure(
                 profile: profile,
                 greeting: greeting,
@@ -4214,10 +5130,53 @@ public final class LibraryViewController: UIViewController,
             cell.onAvatarTapped = { [weak self, weak cell] in
                 self?.presentAvatarActionSheet(sourceView: cell)
             }
+            cell.onStatTapped = { [weak self] target in
+                guard let self = self else { return }
+                switch target {
+                case .favorites:
+                    self.navigationController?.pushViewController(
+                        FavoritesHistoryHubViewController(store: self.store, initialSegment: .favorites),
+                        animated: true
+                    )
+                case .history:
+                    self.navigationController?.pushViewController(
+                        FavoritesHistoryHubViewController(store: self.store, initialSegment: .history),
+                        animated: true
+                    )
+                case .mediaLibraries:
+                    self.scrollToPersonalMediaLibrariesSection()
+                }
+            }
             return cell
 
         case 1:
-            if showsRecentWatchRow && indexPath.row == 0 {
+            let cell = tableView.dequeueReusableCell(
+                withIdentifier: MineBentoDualCardCell.reuseIdentifier,
+                for: indexPath
+            ) as! MineBentoDualCardCell
+            let reportSummary = makeViewingReportTileSummary()
+            cell.configure(
+                favoritesCount: favoritesCount,
+                historyCount: recentWatchHistory.count,
+                reportBadgeText: reportSummary.badge,
+                reportSubtitle: reportSummary.subtitle,
+                isPrivacyMode: store.isPrivacySpaceUnlocked
+            )
+            cell.onOpenHub = { [weak self] in
+                guard let self = self else { return }
+                let hub = FavoritesHistoryHubViewController(store: self.store, initialSegment: .favorites)
+                self.navigationController?.pushViewController(hub, animated: true)
+            }
+            cell.onOpenViewingReport = { [weak self] in
+                self?.openViewingReportFromMine(autoRunAi: false)
+            }
+            return cell
+
+        case 2:
+            let rows = centerRows
+            let rowKind = indexPath.row < rows.count ? rows[indexPath.row] : .downloads
+            switch rowKind {
+            case .recentWatch:
                 let cell = tableView.dequeueReusableCell(
                     withIdentifier: MineRecentWatchStripCell.reuseIdentifier,
                     for: indexPath
@@ -4233,44 +5192,29 @@ public final class LibraryViewController: UIViewController,
                 cell.onSelectHistory = { [weak self] hist, sourceView in
                     self?.openRecentWatch(hist, sourceView: sourceView)
                 }
+                cell.onViewAllTapped = { [weak self] in
+                    guard let self = self else { return }
+                    let hub = FavoritesHistoryHubViewController(store: self.store, initialSegment: .history)
+                    self.navigationController?.pushViewController(hub, animated: true)
+                }
                 return cell
-            }
 
-            let assetIdx = showsRecentWatchRow ? (indexPath.row - 1) : indexPath.row
-            let cell = tableView.dequeueReusableCell(
-                withIdentifier: MineAssetRowCell.reuseIdentifier,
-                for: indexPath
-            ) as! MineAssetRowCell
+            case .aiCurator:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: MineAiCuratorCardCell.reuseIdentifier,
+                    for: indexPath
+                ) as! MineAiCuratorCardCell
+                cell.configure(
+                    isUnlocked: store.isAiLabUnlocked,
+                    isConfigured: store.hasUsableAiCredentials()
+                )
+                return cell
 
-            switch assetIdx {
-            case 0:
-                cell.configure(
-                    title: "我的收藏",
-                    countText: "\(favoritesCount)",
-                    symbol: "heart.fill",
-                    colorStart: UIColor(red: 0.96, green: 0.30, blue: 0.42, alpha: 1.0),
-                    colorEnd: UIColor(red: 0.84, green: 0.16, blue: 0.32, alpha: 1.0),
-                    accessibilityId: "marco.mine.row.favorites"
-                )
-            case 1:
-                cell.configure(
-                    title: "观影记录",
-                    countText: "\(recentWatchHistory.count)",
-                    symbol: "clock.fill",
-                    colorStart: UIColor(red: 0.18, green: 0.54, blue: 0.96, alpha: 1.0),
-                    colorEnd: UIColor(red: 0.08, green: 0.38, blue: 0.86, alpha: 1.0),
-                    accessibilityId: "marco.mine.row.history"
-                )
-            case 3:
-                cell.configure(
-                    title: "观影年度报告",
-                    countText: String(Calendar(identifier: .gregorian).component(.year, from: Date())),
-                    symbol: "chart.bar.fill",
-                    colorStart: UIColor(red: 0.07, green: 0.71, blue: 0.68, alpha: 1),
-                    colorEnd: UIColor(red: 0.05, green: 0.36, blue: 0.58, alpha: 1),
-                    accessibilityId: "marco.mine.row.viewingYear"
-                )
-            default:
+            case .downloads:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: MineAssetRowCell.reuseIdentifier,
+                    for: indexPath
+                ) as! MineAssetRowCell
                 cell.configure(
                     title: "离线下载管理",
                     countText: "\(downloadsCount)",
@@ -4279,8 +5223,8 @@ public final class LibraryViewController: UIViewController,
                     colorEnd: UIColor(red: 0.08, green: 0.56, blue: 0.34, alpha: 1.0),
                     accessibilityId: "marco.mine.row.downloads"
                 )
+                return cell
             }
-            return cell
 
         default:
             let cell = tableView.dequeueReusableCell(
@@ -4345,24 +5289,23 @@ public final class LibraryViewController: UIViewController,
             presentEditProfileAlert()
 
         case 1:
-            if showsRecentWatchRow && indexPath.row == 0 {
+            break
+
+        case 2:
+            let rows = centerRows
+            guard indexPath.row < rows.count else { return }
+            switch rows[indexPath.row] {
+            case .recentWatch:
                 return
-            }
-            MarcoHaptics.selection()
-            let assetIdx = showsRecentWatchRow ? (indexPath.row - 1) : indexPath.row
-            switch assetIdx {
-            case 0:
-                navigationController?.pushViewController(FavoritesCollectionViewController(store: store), animated: true)
-            case 1:
-                navigationController?.pushViewController(WatchHistoryListViewController(store: store), animated: true)
-            case 3:
-                guard !store.isPrivacySpaceUnlocked, !store.isSimulatorDemoMode else { return }
-                navigationController?.pushViewController(ViewingYearViewController(store: store), animated: true)
-            default:
+            case .aiCurator:
+                MarcoHaptics.selection()
+                openAiCuratorFromMine()
+            case .downloads:
+                MarcoHaptics.selection()
                 navigationController?.pushViewController(DownloadsManagerViewController(store: store), animated: true)
             }
 
-        case 2:
+        case 3:
             MarcoHaptics.selection()
             if indexPath.row == mountedMediaEntries.count {
                 presentAddResourceLibrary()
@@ -4378,11 +5321,96 @@ public final class LibraryViewController: UIViewController,
         }
     }
 
+    // MARK: - Drag-and-Drop Reordering for Personal Media Libraries (dnd-kit Neighbor Displacement)
+
+    public func tableView(
+        _ tableView: UITableView,
+        itemsForBeginning session: UIDragSession,
+        at indexPath: IndexPath
+    ) -> [UIDragItem] {
+        guard indexPath.section == mediaLibrariesSection,
+              !store.isSimulatorDemoMode,
+              mountedMediaEntries.count > 1,
+              indexPath.row < mountedMediaEntries.count
+        else {
+            return []
+        }
+        MarcoHaptics.selection()
+        let entry = mountedMediaEntries[indexPath.row]
+        let provider = NSItemProvider(object: entry.stableId as NSString)
+        let dragItem = UIDragItem(itemProvider: provider)
+        dragItem.localObject = entry
+        return [dragItem]
+    }
+
+    public func tableView(
+        _ tableView: UITableView,
+        dropSessionDidUpdate session: UIDropSession,
+        withDestinationIndexPath destinationIndexPath: IndexPath?
+    ) -> UITableViewDropProposal {
+        guard tableView.hasActiveDrag, !mountedMediaEntries.isEmpty else {
+            return UITableViewDropProposal(operation: .forbidden)
+        }
+        if let dest = destinationIndexPath,
+           dest.section != mediaLibrariesSection || dest.row >= mountedMediaEntries.count
+        {
+            return UITableViewDropProposal(operation: .forbidden)
+        }
+        return UITableViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
+    }
+
+    public func tableView(
+        _ tableView: UITableView,
+        targetIndexPathForMoveFromRowAt sourceIndexPath: IndexPath,
+        toProposedIndexPath proposedDestinationIndexPath: IndexPath
+    ) -> IndexPath {
+        guard mountedMediaEntries.count > 0 else { return sourceIndexPath }
+        if proposedDestinationIndexPath.section < mediaLibrariesSection {
+            return IndexPath(row: 0, section: mediaLibrariesSection)
+        }
+        let maxRow = max(0, mountedMediaEntries.count - 1)
+        return IndexPath(row: min(proposedDestinationIndexPath.row, maxRow), section: mediaLibrariesSection)
+    }
+
+    public func tableView(
+        _ tableView: UITableView,
+        performDropWith coordinator: UITableViewDropCoordinator
+    ) {
+        guard !mountedMediaEntries.isEmpty,
+              let item = coordinator.items.first,
+              let draggedEntry = item.dragItem.localObject as? MountedMediaLibraryEntry,
+              let sourceRow = mountedMediaEntries.firstIndex(where: { $0.stableId == draggedEntry.stableId })
+        else {
+            return
+        }
+        let sourceIndexPath = IndexPath(row: sourceRow, section: mediaLibrariesSection)
+        let maxRow = max(0, mountedMediaEntries.count - 1)
+        let rawDest = coordinator.destinationIndexPath?.row ?? maxRow
+        let destRow = min(max(rawDest, 0), maxRow)
+        let destinationIndexPath = IndexPath(row: destRow, section: mediaLibrariesSection)
+        guard sourceIndexPath != destinationIndexPath else {
+            coordinator.drop(item.dragItem, toRowAt: destinationIndexPath)
+            return
+        }
+
+        isPerformingLocalLibraryReorder = true
+        defer { isPerformingLocalLibraryReorder = false }
+
+        tableView.performBatchUpdates {
+            let moved = mountedMediaEntries.remove(at: sourceRow)
+            mountedMediaEntries.insert(moved, at: destRow)
+            tableView.moveRow(at: sourceIndexPath, to: destinationIndexPath)
+        }
+        coordinator.drop(item.dragItem, toRowAt: destinationIndexPath)
+        MarcoHaptics.selection()
+        store.saveMountedMediaLibraryOrder(mountedMediaEntries)
+    }
+
     public func tableView(
         _ tableView: UITableView,
         trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
     ) -> UISwipeActionsConfiguration? {
-        guard indexPath.section == 2, indexPath.row < mountedMediaEntries.count else { return nil }
+        guard indexPath.section == mediaLibrariesSection, indexPath.row < mountedMediaEntries.count else { return nil }
         let entry = mountedMediaEntries[indexPath.row]
 
         switch entry {

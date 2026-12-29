@@ -213,11 +213,117 @@ public enum PlaybackLineSelectionResolver {
         return nil
     }
 
+    /// Locates the watched episode inside `line` using canonical media identity first,
+    /// then exact episode title, then bounded episode index.
+    public static func resolveHistoryEpisodeIndex(
+        in line: CmsLine,
+        historyEpisodeMediaId: String? = nil,
+        historyEpisodeName: String? = nil,
+        historyEpisodeIndex: Int? = nil
+    ) -> Int? {
+        guard !line.episodes.isEmpty else { return nil }
+        let cleanMediaId = WatchHistoryItem.normalizeMediaId(historyEpisodeMediaId ?? "")
+        if !cleanMediaId.isEmpty,
+           let mediaIdx = line.episodes.firstIndex(where: {
+               WatchHistoryItem.mediaIdentityForUrl($0.url) == cleanMediaId
+           })
+        {
+            return mediaIdx
+        }
+        let cleanEpName = (historyEpisodeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanEpName.isEmpty,
+           let nameIdx = line.episodes.firstIndex(where: {
+               $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                   .caseInsensitiveCompare(cleanEpName) == .orderedSame
+           })
+        {
+            return nameIdx
+        }
+        if let rawIdx = historyEpisodeIndex, line.episodes.indices.contains(rawIdx) {
+            return rawIdx
+        }
+        return nil
+    }
+
+    private static func matchWatchHistoryLineIndex(
+        in lines: [CmsLine],
+        historyLineId: String?,
+        historyLineName: String?,
+        historyEpisodeMediaId: String?,
+        historyEpisodeName: String?,
+        anyNonEmpty: Bool
+    ) -> Int? {
+        let cleanHistId = (historyLineId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHistName = (historyLineName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMediaId = WatchHistoryItem.normalizeMediaId(historyEpisodeMediaId ?? "")
+        let cleanEpName = (historyEpisodeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func lineContainsEpisode(_ line: CmsLine) -> Bool {
+            if !cleanMediaId.isEmpty,
+               line.episodes.contains(where: { WatchHistoryItem.mediaIdentityForUrl($0.url) == cleanMediaId })
+            {
+                return true
+            }
+            if !cleanEpName.isEmpty,
+               line.episodes.contains(where: {
+                   $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                       .caseInsensitiveCompare(cleanEpName) == .orderedSame
+               })
+            {
+                return true
+            }
+            return false
+        }
+
+        if !cleanHistId.isEmpty || !cleanHistName.isEmpty {
+            let baseTarget = normalizedBaseLineName(cleanHistName)
+            let candidateIndices = lines.indices.filter { idx in
+                let cand = lines[idx]
+                if anyNonEmpty && cand.episodes.isEmpty { return false }
+                let candId = cand.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let candName = cand.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanHistId.isEmpty && (candId == cleanHistId || candId.hasPrefix("\(cleanHistId)|") || cleanHistId.hasPrefix("\(candId)|")) {
+                    return true
+                }
+                if !cleanHistName.isEmpty && candName.caseInsensitiveCompare(cleanHistName) == .orderedSame {
+                    return true
+                }
+                if !baseTarget.isEmpty && normalizedBaseLineName(candName) == baseTarget {
+                    return true
+                }
+                return false
+            }
+
+            if let exactWithEpisode = candidateIndices.first(where: { lineContainsEpisode(lines[$0]) }) {
+                return exactWithEpisode
+            }
+
+            let histSnap = SelectedLineSnapshot(id: cleanHistId, name: cleanHistName, fallbackIndex: 0)
+            if let matched = matchPreservedLineIndex(snapshot: histSnap, in: lines, allowFallbackIndex: false) {
+                let matchedLine = lines[matched]
+                if !matchedLine.episodes.isEmpty || !anyNonEmpty {
+                    return matched
+                }
+            }
+        }
+
+        if !cleanMediaId.isEmpty,
+           let byMediaId = lines.indices.first(where: { idx in
+               (!anyNonEmpty || !lines[idx].episodes.isEmpty)
+                   && lines[idx].episodes.contains(where: { WatchHistoryItem.mediaIdentityForUrl($0.url) == cleanMediaId })
+           })
+        {
+            return byMediaId
+        }
+        return nil
+    }
+
     /// Resolves the active line index with strict precedence:
     /// 1. Explicit user tap (`userExplicitlySelected == true`) ALWAYS wins — never reverted by watch history,
     ///    `preferredLine`, or unlogged netdisk tier checks.
-    /// 2. Handoff / preserved initial snapshot (e.g., Detail -> Mini-Player transition).
-    /// 3. Matching watch history line.
+    /// 2. Handoff / preserved initial snapshot (unless `prioritizeWatchHistoryOverInitialSnapshot == true`,
+    ///    such as Stage 1 -> Stage 2 expansion when resuming watch history).
+    /// 3. Matching watch history line (disambiguated by episode media identity / episode name).
     /// 4. User global `preferredLine` setting (if playable and non-empty).
     /// 5. Best playable line according to `CmsClient.netdiskLinePlayabilityTier`.
     public static func resolveLineIndex(
@@ -228,6 +334,9 @@ public enum PlaybackLineSelectionResolver {
         preferredInitialSnapshot: SelectedLineSnapshot? = nil,
         historyLineId: String? = nil,
         historyLineName: String? = nil,
+        historyEpisodeMediaId: String? = nil,
+        historyEpisodeName: String? = nil,
+        prioritizeWatchHistoryOverInitialSnapshot: Bool = false,
         preferredLineKeyword: String? = nil,
         loggedInDrives: Set<String>,
         routeCosts: [Int: Double] = [:]
@@ -251,6 +360,19 @@ public enum PlaybackLineSelectionResolver {
         let bestTier = CmsClient.netdiskLinePlayabilityTier(lines[bestIdx], loggedInDrives: loggedInDrives)
         let anyNonEmpty = lines.contains(where: { !$0.episodes.isEmpty })
 
+        if prioritizeWatchHistoryOverInitialSnapshot,
+           let histMatched = matchWatchHistoryLineIndex(
+               in: lines,
+               historyLineId: historyLineId,
+               historyLineName: historyLineName,
+               historyEpisodeMediaId: historyEpisodeMediaId,
+               historyEpisodeName: historyEpisodeName,
+               anyNonEmpty: anyNonEmpty
+           )
+        {
+            return histMatched
+        }
+
         // 2. Preserved initial snapshot (when user did not explicitly click yet, e.g. handoff)
         if let initSnap = preferredInitialSnapshot,
            let matched = matchPreservedLineIndex(snapshot: initSnap, in: lines, allowFallbackIndex: false)
@@ -263,16 +385,15 @@ public enum PlaybackLineSelectionResolver {
         }
 
         // 3. Watch history
-        let cleanHistId = (historyLineId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanHistName = (historyLineName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanHistId.isEmpty || !cleanHistName.isEmpty {
-            let histSnap = SelectedLineSnapshot(id: cleanHistId, name: cleanHistName, fallbackIndex: 0)
-            if let matched = matchPreservedLineIndex(snapshot: histSnap, in: lines, allowFallbackIndex: false) {
-                let matchedLine = lines[matched]
-                if !matchedLine.episodes.isEmpty || !anyNonEmpty {
-                    return matched
-                }
-            }
+        if let histMatched = matchWatchHistoryLineIndex(
+            in: lines,
+            historyLineId: historyLineId,
+            historyLineName: historyLineName,
+            historyEpisodeMediaId: historyEpisodeMediaId,
+            historyEpisodeName: historyEpisodeName,
+            anyNonEmpty: anyNonEmpty
+        ) {
+            return histMatched
         }
 
         // 4. Global preferred line keyword

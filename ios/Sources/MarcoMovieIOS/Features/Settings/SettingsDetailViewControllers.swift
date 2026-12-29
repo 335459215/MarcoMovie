@@ -4287,7 +4287,7 @@ public final class AiLabSettingsViewController: MarcoBaseSettingsTableController
         switch section {
         case 0: return unlocked ? 2 : 1
         case 1: return 2
-        case 2: return 2
+        case 2: return 3
         case 3: return (unlocked && store.storage.aiUsage().totalTokens > 0) ? 2 : 1
         default: return 0
         }
@@ -4391,6 +4391,21 @@ public final class AiLabSettingsViewController: MarcoBaseSettingsTableController
                 if !unlocked { applyAiLockedRowAppearance(to: cell) }
                 return cell
             }
+            if indexPath.row == 1 {
+                let ready = unlocked && store.hasUsableAiCredentials()
+                let cell = makeIconSubtitleCell(
+                    title: "AI 观影报告总结与类型荐片",
+                    subtitle: ready
+                        ? "按周 / 月 / 季 / 年总结观影报告，剖析最爱类型并定制荐片"
+                        : (unlocked ? "先在上方卡包接入 AI 配置即可一键分析最爱类型并荐片" : "解锁并接入 AI 配置后总结报告最爱类型进行荐片"),
+                    symbol: "chart.bar.xaxis",
+                    tint: UIColor(red: 0.56, green: 0.36, blue: 0.94, alpha: 1.0),
+                    accessory: .disclosureIndicator
+                )
+                cell.accessibilityIdentifier = "marco.settings.ai.portal.viewing_report_picks"
+                if !unlocked { applyAiLockedRowAppearance(to: cell) }
+                return cell
+            }
             let cell = makeIconSubtitleCell(
                 title: "AI 多格式智能造源工坊",
                 subtitle: unlocked
@@ -4453,6 +4468,22 @@ public final class AiLabSettingsViewController: MarcoBaseSettingsTableController
             let vc = AiFeaturesSubpageViewController(store: store)
             navigationController?.pushViewController(vc, animated: true)
         case (2, 1):
+            guard !store.isPrivacySpaceUnlocked else {
+                showMessage(title: "隐私空间安全熔断", message: "隐私空间已硬性禁用外部 AI 联网分析与观影报告。")
+                return
+            }
+            if !store.hasUsableAiCredentials() {
+                let vc = AiConfigurationSubpageViewController(store: store)
+                navigationController?.pushViewController(vc, animated: true)
+                return
+            }
+            let reportVC = ViewingYearViewController(
+                store: store,
+                initialGranularity: .month,
+                autoRunAiAnalysis: true
+            )
+            navigationController?.pushViewController(reportVC, animated: true)
+        case (2, 2):
             let vc = AiSourceWorkshopViewController(store: store)
             navigationController?.pushViewController(vc, animated: true)
         case (3, 1):
@@ -7685,7 +7716,7 @@ public final class AiFeaturesSubpageViewController: MarcoBaseSettingsTableContro
         case 0: return 4
         case 1: return 4
         case 2: return 1
-        case 3: return 3
+        case 3: return 4
         default: return 0
         }
     }
@@ -7793,6 +7824,20 @@ public final class AiFeaturesSubpageViewController: MarcoBaseSettingsTableContro
                 if !unlocked { applyAiLockedRowAppearance(to: cell) }
                 return cell
 
+            case 2:
+                let cell = makeSubtitleCell(
+                    title: "AI 观影报告总结与类型荐片",
+                    subtitle: unlocked
+                        ? (store.hasUsableAiCredentials()
+                            ? "结合周/月/季/年观影报告分析最爱类型并智能荐片"
+                            : "请先完成 AI 接入配置以启用报告分析与荐片")
+                        : "需先输入 Ed25519 口令解锁",
+                    accessory: .disclosureIndicator
+                )
+                cell.accessibilityIdentifier = "marco.settings.ai.features.viewing_report_picks"
+                if !unlocked { applyAiLockedRowAppearance(to: cell) }
+                return cell
+
             default:
                 let cell = makeSubtitleCell(
                     title: "AI 多格式智能造源工坊",
@@ -7845,6 +7890,23 @@ public final class AiFeaturesSubpageViewController: MarcoBaseSettingsTableContro
             promptSmartSubtitleHunter()
 
         case (3, 2):
+            guard !store.isPrivacySpaceUnlocked else {
+                showMessage(title: "隐私空间安全熔断", message: "隐私空间已硬性禁用外部 AI 联网分析与观影报告。")
+                return
+            }
+            if !store.hasUsableAiCredentials() {
+                let vc = AiConfigurationSubpageViewController(store: store)
+                navigationController?.pushViewController(vc, animated: true)
+                return
+            }
+            let reportVC = ViewingYearViewController(
+                store: store,
+                initialGranularity: .month,
+                autoRunAiAnalysis: true
+            )
+            navigationController?.pushViewController(reportVC, animated: true)
+
+        case (3, 3):
             let vc = AiSourceWorkshopViewController(store: store)
             navigationController?.pushViewController(vc, animated: true)
 

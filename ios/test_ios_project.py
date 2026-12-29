@@ -7822,11 +7822,114 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
         self.assertIn("openFullChangelogSubpage(for: release)", settings_detail_src)
         self.assertIn("marco.settings.software_update.view_full_notes", settings_detail_src)
 
+    def test_harmonyos_favorites_history_hub_bento_mine_multi_period_report_and_resume_priority(self):
+        """Regression guard for:
+        1. Native cubic-bezier, physical spring layout reflow, rolling digits & async action pill primitives in MarcoDesignTokens.swift
+        2. HarmonyOS-style merged Favorites & Watch History hub (FavoritesHistoryHubViewController + split pane + drag reorder)
+        3. Redesigned 4-section Bento '我的' page (MineBentoDualCardCell, MineAiCuratorCardCell, personal media drag reorder)
+        4. Multi-period Viewing Report (week / month / quarter / year) + AI Lab genre summary & recommendations
+        5. Original site, depot, route & episode auto-resume priority on watch history tap
+        """
+        tokens_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "DesignSystem" / "MarcoDesignTokens.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "public enum MarcoMotion",
+            "snappyControlPoints",
+            "animateSpring(",
+            "animateBezier(",
+            "public final class MarcoRollingNumberView",
+            "public final class MarcoGlassSegmentedBar",
+            "public final class MarcoAsyncActionPillButton",
+        ):
+            self.assertIn(token, tokens_src, f"MarcoDesignTokens.swift missing {token}")
+
+        viewing_core_src = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Playback" / "ViewingYear.swift"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("import UIKit", viewing_core_src, "ViewingYear.swift in MarcoIOSCore must stay pure Foundation")
+        for token in (
+            "public enum ViewingReportGranularity",
+            "case week = 0",
+            "case month = 1",
+            "case quarter = 2",
+            "case year = 3",
+            "public enum ViewingPeriodKey",
+            "public struct ViewingPeriodReport",
+            "public func availablePeriods(",
+            "public func report(for key: ViewingPeriodKey",
+        ):
+            self.assertIn(token, viewing_core_src, f"ViewingYear.swift missing {token}")
+
+        ai_src = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Services" / "AiService.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "public struct ViewingReportInsight",
+            "public func analyzeViewingReportAndRecommend(",
+            "guard !isPrivateSpace else",
+        ):
+            self.assertIn(token, ai_src, f"AiService.swift missing {token}")
+
+        viewing_vc_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "ViewingYearViewController.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            'title = "观影报告"',
+            "MarcoGlassSegmentedBar",
+            "MarcoRollingNumberView",
+            "analyzeViewingReportAndRecommend(",
+            "AI 实验室 · 类型画像与荐片",
+        ):
+            self.assertIn(token, viewing_vc_src, f"ViewingYearViewController.swift missing {token}")
+
+        library_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "LibraryViewController.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "public class FavoritesHistoryHubViewController",
+            "public final class FavoritesCollectionViewController: FavoritesHistoryHubViewController",
+            "public final class WatchHistoryListViewController: FavoritesHistoryHubViewController",
+            "隐私模式不保留任何观看历史记录",
+            "marco.library.hub_segmented_bar",
+            "MineBentoDualCardCell",
+            "MineAiCuratorCardCell",
+            "marco.mine.bento.library_hub",
+            "marco.mine.bento.ai_curator",
+            "saveMountedMediaLibraryOrder(",
+            "store.resolveSiteForWatchHistory(hist)",
+        ):
+            self.assertIn(token, library_src, f"LibraryViewController.swift missing {token}")
+
+        storage_src = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Storage" / "IOSStorageManager.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("public func resolveHistorySite(", storage_src)
+
+        store_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "App" / "AppStateStore.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("public func resolveSiteForWatchHistory(", store_src)
+        self.assertIn("public func saveMountedMediaLibraryOrder(", store_src)
+
+        resolver_src = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Playback" / "PlaybackLineSelectionResolver.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("public static func resolveHistoryEpisodeIndex(", resolver_src)
+        self.assertIn("prioritizeWatchHistoryOverInitialSnapshot: Bool = false", resolver_src)
+
+        detail_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Detail" / "VideoDetailViewController.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("evaluateHistoryRouteSettlementAndAutoResume(", detail_src)
+        self.assertIn("tryAutoResumePlaybackIfNeeded(", detail_src)
+
+        home_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Home" / "HomeViewController.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("store.resolveSiteForWatchHistory(item)", home_src)
+
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-
 
