@@ -149,7 +149,8 @@ final class ViewingYearTests: XCTestCase {
         XCTAssertEqual(weekReport.total, 3_000_000)
         XCTAssertEqual(weekReport.workCount, 2)
         XCTAssertEqual(weekReport.activeDays, 2)
-        XCTAssertEqual(weekReport.genres.first?.name, "科幻")
+        XCTAssertEqual(Set(weekReport.genres.prefix(2).map(\.name)), ["科幻", "悬疑"])
+        XCTAssertEqual(weekReport.genres.first?.milliseconds, 1_800_000)
 
         // Y2K boundary (2000-01-01 Saturday -> ISO Monday 1999-12-27) & leap February 2024
         let y2kWeek = try XCTUnwrap(ViewingPeriodKey.containing(dayID: 20_000_101, granularity: .week, timeZone: utc))
@@ -314,17 +315,18 @@ final class ViewingYearTests: XCTestCase {
         XCTAssertEqual(tombs["add:\(fav2.key)"], reorderedVisible[1].updated)
         XCTAssertEqual(storage.favorites().count, 4)
 
-        // Undo-capable history removal keeps ViewingJournal intact until finalized
+        // Undo-capable history removal hides hours while deleted, restores them on undo, and erases permanently when finalized
         let hist = WatchHistoryItem(site: "pub_a", id: "1", title: "甲", position: 30_000, duration: 90_000)
         let mid2026 = Date(timeIntervalSince1970: 1_780_000_000)
         storage.upsertWatchHistory(hist)
         storage.recordViewing(hist, credits: one, milliseconds: 45_000, ending: mid2026, config: cfg)
         XCTAssertEqual(storage.visibleViewingJournal(for: cfg).report(year: 2026).total, 45_000)
         storage.removeWatchHistory(site: hist.site, id: hist.id, pruneViewingJournal: false)
-        XCTAssertEqual(storage.visibleViewingJournal(for: cfg).report(year: 2026).total, 45_000)
+        XCTAssertEqual(storage.visibleViewingJournal(for: cfg).report(year: 2026).total, 0)
         storage.upsertWatchHistory(hist)
         XCTAssertEqual(storage.visibleViewingJournal(for: cfg).report(year: 2026).total, 45_000)
         storage.removeWatchHistory(site: hist.site, id: hist.id, pruneViewingJournal: true)
+        storage.upsertWatchHistory(hist)
         XCTAssertEqual(storage.visibleViewingJournal(for: cfg).report(year: 2026).total, 0)
 
         // AI fenced JSON extraction skips non-JSON prose braces before fenced payload
