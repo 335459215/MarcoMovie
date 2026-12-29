@@ -1210,8 +1210,13 @@ public class FavoritesHistoryHubViewController: UIViewController,
     private var undoHideTask: Task<Void, Never>?
     private var networkObserver: NSObjectProtocol?
     private var artworkResolveObserver: NSObjectProtocol?
+    private var cachedCardSubtitleMode: String = "remarks"
+    private var cachedSiteDisplayNames: [String: String] = [:]
 
     public var currentSegmentForTesting: Segment { activeSegment }
+    public var segmentedBarFrameForTesting: CGRect { segmentedBar.frame }
+    public var segmentedHeaderFrameForTesting: CGRect { segmentedHeaderContainer.frame }
+    public var collectionViewFrameForTesting: CGRect { collectionView?.frame ?? .zero }
 
     public init(store: AppStateStore = .shared, initialSegment: Segment = .favorites) {
         self.store = store
@@ -1291,6 +1296,15 @@ public class FavoritesHistoryHubViewController: UIViewController,
         reloadVisibleArtworkIfNeeded()
     }
 
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isMovingFromParent || isBeingDismissed {
+            undoHideTask?.cancel()
+            finalizePendingHistoryDeleteIfNeeded()
+            lastDeletedHistory = nil
+        }
+    }
+
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateSplitPaneGeometry(animated: false)
@@ -1338,6 +1352,8 @@ public class FavoritesHistoryHubViewController: UIViewController,
 
         segmentedHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
         segmentedHeaderContainer.backgroundColor = .clear
+        segmentedHeaderContainer.setContentHuggingPriority(.required, for: .vertical)
+        segmentedHeaderContainer.setContentCompressionResistancePriority(.required, for: .vertical)
         leftBrowserContainer.addSubview(segmentedHeaderContainer)
 
         segmentedBar.translatesAutoresizingMaskIntoConstraints = false
@@ -1389,9 +1405,10 @@ public class FavoritesHistoryHubViewController: UIViewController,
             segmentedHeaderContainer.topAnchor.constraint(equalTo: leftBrowserContainer.topAnchor, constant: 8),
             segmentedHeaderContainer.leadingAnchor.constraint(equalTo: leftBrowserContainer.leadingAnchor),
             segmentedHeaderContainer.trailingAnchor.constraint(equalTo: leftBrowserContainer.trailingAnchor),
+            segmentedHeaderContainer.heightAnchor.constraint(equalToConstant: 44),
 
             segmentedBar.topAnchor.constraint(equalTo: segmentedHeaderContainer.topAnchor, constant: 2),
-            segmentedBar.bottomAnchor.constraint(equalTo: segmentedHeaderContainer.bottomAnchor, constant: -4),
+            segmentedBar.heightAnchor.constraint(equalToConstant: MarcoGlassSegmentedBar.preferredHeight),
             segmentedBar.centerXAnchor.constraint(equalTo: segmentedHeaderContainer.centerXAnchor),
             barLead,
             barTrail,
@@ -1603,11 +1620,10 @@ public class FavoritesHistoryHubViewController: UIViewController,
             case .favorite(let fav):
                 let cell = cv.dequeueReusableCell(withReuseIdentifier: PosterCardCell.reuseIdentifier, for: ip) as! PosterCardCell
                 let isPriv = self.store.isPrivacySpaceUnlocked || self.store.config.isPrivateSiteKey(fav.site)
-                let subtitleMode = self.store.storage.preferences().cardSubtitleMode
                 cell.configure(with: PosterCardModel(
                     id: fav.key,
                     title: fav.title,
-                    subtitle: self.subtitleText(for: fav, mode: subtitleMode),
+                    subtitle: self.subtitleText(for: fav, mode: self.cachedCardSubtitleMode),
                     badge: self.store.isPrivacySpaceUnlocked && isPriv ? "私密" : nil,
                     posterURL: fav.poster,
                     headers: self.store.headers(forSiteKey: fav.site),
@@ -1627,15 +1643,44 @@ public class FavoritesHistoryHubViewController: UIViewController,
         }
     }
 
+    private func rebuildSiteDisplayNameIndex() {
+        cachedCardSubtitleMode = store.storage.preferences().cardSubtitleMode
+        guard cachedCardSubtitleMode == "site" else {
+            cachedSiteDisplayNames = [:]
+            return
+        }
+        var map: [String: String] = [:]
+        let isPriv = store.isPrivacySpaceUnlocked
+        func register(_ sites: [CmsSite]) {
+            for site in sites where site.isEffectivelyPrivate == isPriv {
+                let name = site.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                if map[site.key] == nil { map[site.key] = name }
+                if !site.rawKey.isEmpty, map[site.rawKey] == nil { map[site.rawKey] = name }
+            }
+        }
+        register(store.visibleAvailableSites())
+        for opt in store.allSelectableDepotOptions() {
+            register(store.sitesInDepotOption(opt))
+        }
+        register(store.config.sites)
+        cachedSiteDisplayNames = map
+    }
+
     private func subtitleText(for fav: FavoriteItem, mode: String) -> String? {
         let trimmedRemarks = fav.remarks.trimmingCharacters(in: .whitespacesAndNewlines)
         switch mode {
         case "none":
             return nil
         case "site":
-            let resolved = store.resolveSiteForFavorite(fav)
-            let siteName = resolved.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !siteName.isEmpty && siteName != "收藏片源" { return siteName }
+            if let direct = cachedSiteDisplayNames[fav.site] {
+                return direct
+            }
+            if let raw = CmsSite.parseScopedKey(fav.site)?.rawKey,
+               let byRaw = cachedSiteDisplayNames[raw]
+            {
+                return byRaw
+            }
             return fav.site.isEmpty ? (trimmedRemarks.isEmpty ? nil : trimmedRemarks) : fav.site
         default:
             return trimmedRemarks.isEmpty ? nil : trimmedRemarks
@@ -1788,6 +1833,7 @@ public class FavoritesHistoryHubViewController: UIViewController,
 
     private func reloadHubData(animated: Bool) {
         let isPriv = store.isPrivacySpaceUnlocked
+        rebuildSiteDisplayNameIndex()
         favoriteItems = fetchCurrentFavorites()
         if isPriv {
             historyItems = []
@@ -4193,6 +4239,33 @@ private final class MineMediaLibraryRowCell: UITableViewCell {
     }
 }
 
+/// Nonisolated bridge so Objective-C `NSItemProvider` completion blocks
+/// (invoked on background queues) never inherit `@MainActor` isolation under Swift 6 SE-0423.
+private enum AvatarItemProviderLoader {
+    static func loadCroppedAvatarJpeg(
+        from provider: NSItemProvider,
+        targetSize: CGFloat,
+        completion: @escaping @Sendable (Data) -> Void
+    ) {
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            provider.loadObject(ofClass: UIImage.self) { object, _ in
+                guard let rawImage = object as? UIImage,
+                      let jpegData = MineAvatarArtworkRenderer.centerSquareCroppedJpegData(from: rawImage, targetSize: targetSize)
+                else { return }
+                completion(jpegData)
+            }
+        } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                guard let data = data,
+                      let rawImage = UIImage(data: data),
+                      let jpegData = MineAvatarArtworkRenderer.centerSquareCroppedJpegData(from: rawImage, targetSize: targetSize)
+                else { return }
+                completion(jpegData)
+            }
+        }
+    }
+}
+
 // MARK: - Apple Settings-Style Personal Center ("我的") View Controller
 
 public final class LibraryViewController: UIViewController,
@@ -4201,6 +4274,12 @@ public final class LibraryViewController: UIViewController,
     UITableViewDragDelegate,
     UITableViewDropDelegate,
     PHPickerViewControllerDelegate {
+
+    private enum MineCenterRow: Equatable {
+        case recentWatch
+        case aiCurator
+        case downloads
+    }
 
     private let mediaLibrariesSection = 3
     private let store: AppStateStore
@@ -4229,8 +4308,10 @@ public final class LibraryViewController: UIViewController,
     private var isRegularHeaderLayoutActive: Bool?
 
     private var recentWatchHistory: [WatchHistoryItem] = []
+    private var committedCenterRows: [MineCenterRow] = [.aiCurator, .downloads]
     private var favoritesCount: Int = 0
     private var downloadsCount: Int = 0
+    private var downloadsCountTask: Task<Void, Never>?
     private var mountedMediaEntries: [MountedMediaLibraryEntry] = []
     private var pendingShortcutSegment: Int?
     private var needsDataRefresh = false
@@ -4287,6 +4368,7 @@ public final class LibraryViewController: UIViewController,
     }
 
     deinit {
+        downloadsCountTask?.cancel()
         if let observer = networkObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -4671,9 +4753,34 @@ public final class LibraryViewController: UIViewController,
         mountedMediaEntries = store.mountedMediaLibraries()
     }
 
+    private func computeCenterRows() -> [MineCenterRow] {
+        var rows: [MineCenterRow] = []
+        if !recentWatchHistory.isEmpty {
+            rows.append(.recentWatch)
+        }
+        if !store.isPrivacySpaceUnlocked {
+            rows.append(.aiCurator)
+        }
+        rows.append(.downloads)
+        return rows
+    }
+
+    private func configureDownloadsAssetRowCell(_ cell: MineAssetRowCell) {
+        cell.configure(
+            title: "离线下载管理",
+            countText: "\(downloadsCount)",
+            symbol: "arrow.down.circle.fill",
+            colorStart: UIColor(red: 0.16, green: 0.72, blue: 0.44, alpha: 1.0),
+            colorEnd: UIColor(red: 0.08, green: 0.56, blue: 0.34, alpha: 1.0),
+            accessibilityId: "marco.mine.row.downloads"
+        )
+    }
+
     private func reloadAllData() {
+        downloadsCountTask?.cancel()
         refreshMountedLibrariesSync()
         recentWatchHistory = store.isPrivacySpaceUnlocked ? [] : store.visibleWatchHistory()
+        committedCenterRows = computeCenterRows()
 
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode {
@@ -4699,6 +4806,7 @@ public final class LibraryViewController: UIViewController,
     }
 
     private func refreshDownloadsCountSilently() {
+        downloadsCountTask?.cancel()
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode {
             downloadsCount = SimulatorDemoFixtures.downloads.count
@@ -4717,9 +4825,10 @@ public final class LibraryViewController: UIViewController,
             downloadsCount = syncCount
             reloadDownloadsRowIfVisible()
         }
-        Task { [weak self] in
+        downloadsCountTask = Task { [weak self] in
             guard let self = self else { return }
             let tasks = await self.store.downloadManager.allTasks(includePrivate: false)
+            guard !Task.isCancelled else { return }
             let newDownloadsCount = self.store.isPrivacySpaceUnlocked ? 0 : tasks.count
             guard newDownloadsCount != self.downloadsCount else { return }
             self.downloadsCount = newDownloadsCount
@@ -4733,13 +4842,16 @@ public final class LibraryViewController: UIViewController,
 
     private func reloadDownloadsRowIfVisible() {
         guard isViewLoaded else { return }
-        if let downloadsRow = centerRows.firstIndex(of: .downloads),
-           tableView.numberOfSections > 2,
-           downloadsRow < tableView.numberOfRows(inSection: 2)
+        let liveRows = computeCenterRows()
+        if needsDataRefresh || committedCenterRows != liveRows || tableView.numberOfSections != 4 {
+            needsDataRefresh = false
+            reloadAllData()
+            return
+        }
+        if let downloadsRow = committedCenterRows.firstIndex(of: .downloads),
+           let cell = tableView.cellForRow(at: IndexPath(row: downloadsRow, section: 2)) as? MineAssetRowCell
         {
-            tableView.reloadRows(at: [IndexPath(row: downloadsRow, section: 2)], with: .none)
-        } else {
-            tableView.reloadData()
+            configureDownloadsAssetRowCell(cell)
         }
     }
 
@@ -4781,24 +4893,9 @@ public final class LibraryViewController: UIViewController,
         picker.dismiss(animated: true)
         guard let provider = results.first?.itemProvider else { return }
 
-        if provider.canLoadObject(ofClass: UIImage.self) {
-            provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
-                guard let rawImage = object as? UIImage,
-                      let jpegData = MineAvatarArtworkRenderer.centerSquareCroppedJpegData(from: rawImage, targetSize: 512)
-                else { return }
-                Task { @MainActor [weak self] in
-                    self?.applyPickedAvatarJpegData(jpegData)
-                }
-            }
-        } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
-                guard let data = data,
-                      let rawImage = UIImage(data: data),
-                      let jpegData = MineAvatarArtworkRenderer.centerSquareCroppedJpegData(from: rawImage, targetSize: 512)
-                else { return }
-                Task { @MainActor [weak self] in
-                    self?.applyPickedAvatarJpegData(jpegData)
-                }
+        AvatarItemProviderLoader.loadCroppedAvatarJpeg(from: provider, targetSize: 512) { [weak self] jpegData in
+            Task { @MainActor [weak self] in
+                self?.applyPickedAvatarJpegData(jpegData)
             }
         }
     }
@@ -5053,24 +5150,6 @@ public final class LibraryViewController: UIViewController,
 
     // MARK: - UITableViewDataSource (4-Section Bento Layout)
 
-    private enum MineCenterRow: Equatable {
-        case recentWatch
-        case aiCurator
-        case downloads
-    }
-
-    private var centerRows: [MineCenterRow] {
-        var rows: [MineCenterRow] = []
-        if !recentWatchHistory.isEmpty {
-            rows.append(.recentWatch)
-        }
-        if !store.isPrivacySpaceUnlocked {
-            rows.append(.aiCurator)
-        }
-        rows.append(.downloads)
-        return rows
-    }
-
     public func numberOfSections(in tableView: UITableView) -> Int {
         4
     }
@@ -5101,7 +5180,7 @@ public final class LibraryViewController: UIViewController,
         case 1:
             return 1
         case 2:
-            return centerRows.count
+            return committedCenterRows.count
         case 3:
             return mountedMediaEntries.count + 1
         default:
@@ -5173,7 +5252,7 @@ public final class LibraryViewController: UIViewController,
             return cell
 
         case 2:
-            let rows = centerRows
+            let rows = committedCenterRows
             let rowKind = indexPath.row < rows.count ? rows[indexPath.row] : .downloads
             switch rowKind {
             case .recentWatch:
@@ -5215,14 +5294,7 @@ public final class LibraryViewController: UIViewController,
                     withIdentifier: MineAssetRowCell.reuseIdentifier,
                     for: indexPath
                 ) as! MineAssetRowCell
-                cell.configure(
-                    title: "离线下载管理",
-                    countText: "\(downloadsCount)",
-                    symbol: "arrow.down.circle.fill",
-                    colorStart: UIColor(red: 0.16, green: 0.72, blue: 0.44, alpha: 1.0),
-                    colorEnd: UIColor(red: 0.08, green: 0.56, blue: 0.34, alpha: 1.0),
-                    accessibilityId: "marco.mine.row.downloads"
-                )
+                configureDownloadsAssetRowCell(cell)
                 return cell
             }
 
@@ -5292,7 +5364,7 @@ public final class LibraryViewController: UIViewController,
             break
 
         case 2:
-            let rows = centerRows
+            let rows = committedCenterRows
             guard indexPath.row < rows.count else { return }
             switch rows[indexPath.row] {
             case .recentWatch:

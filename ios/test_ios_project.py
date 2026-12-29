@@ -7923,11 +7923,36 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("evaluateHistoryRouteSettlementAndAutoResume(", detail_src)
         self.assertIn("tryAutoResumePlaybackIfNeeded(", detail_src)
+        self.assertIn("peekSitesInDepotOption(", detail_src)
 
         home_src = (
             IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Home" / "HomeViewController.swift"
         ).read_text(encoding="utf-8")
         self.assertIn("store.resolveSiteForWatchHistory(item)", home_src)
+
+        tokens_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "DesignSystem" / "MarcoDesignTokens.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("public static let preferredHeight: CGFloat = 38", tokens_src)
+        self.assertIn("heightAnchor.constraint(equalToConstant: Self.preferredHeight)", tokens_src)
+        self.assertNotIn("heightAnchor.constraint(greaterThanOrEqualToConstant: 38)", tokens_src)
+
+        self.assertIn("segmentedHeaderContainer.heightAnchor.constraint(equalToConstant: 44)", library_src)
+        self.assertIn("committedCenterRows", library_src)
+        self.assertIn("AvatarItemProviderLoader", library_src)
+        self.assertNotIn("tableView.reloadRows(at: [IndexPath(row: downloadsRow, section: 2)]", library_src)
+        self.assertIn("CTFontCreateWithFontDescriptor(", viewing_vc_src)
+        self.assertIn("public func peekSitesInDepotOption(", store_src)
+
+        spatial_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "DesignSystem" / "SpatialPosterImageView.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("PosterMatte.enqueue(", spatial_src)
+
+        calendar_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "SeriesCalendarViewController.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("SeriesNotificationBridge", calendar_src)
 
 
 if __name__ == "__main__":

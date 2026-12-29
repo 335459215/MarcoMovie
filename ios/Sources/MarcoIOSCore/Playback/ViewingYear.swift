@@ -395,7 +395,10 @@ public enum ViewingPeriodKey: Hashable, Sendable {
             let ed = endID % 100
             let weekdayNames = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             let shortNames = ["一", "二", "三", "四", "五", "六", "日"]
-            let indexMap = Dictionary(uniqueKeysWithValues: dayIDs.enumerated().map { ($0.element, $0.offset) })
+            let indexMap = Dictionary(
+                dayIDs.enumerated().map { ($0.element, $0.offset) },
+                uniquingKeysWith: { first, _ in first }
+            )
             let summaryLabels = dayIDs.enumerated().map { idx, id in
                 "\(weekdayNames[idx])（\((id / 100) % 100)/\(id % 100)）"
             }

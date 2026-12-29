@@ -1056,8 +1056,17 @@ public final class AppStateStore {
             return visiblePool.filter { $0.subscriptionId == option.subscriptionId }
         }
 
-        let liveSub = storage.subscriptions().first(where: { $0.id == option.subscriptionId }) ?? option.subscription
+        if option.isActive {
+            return visiblePool.filter { $0.subscriptionId == option.subscriptionId }
+        }
+
         let cleanDepotUrl = depot.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = Self.depotSwitchCacheKey(subscriptionId: option.subscriptionId, depotUrl: cleanDepotUrl)
+        if let cached = cachedDepotSwitchByKey[cacheKey] {
+            return cached.sites.filter { $0.isEffectivelyPrivate == isPrivacySpaceUnlocked }
+        }
+
+        let liveSub = storage.subscriptions().first(where: { $0.id == option.subscriptionId }) ?? option.subscription
         let cleanActiveUrl = liveSub.activeDepotUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let isCurrentlyLoaded = (!cleanActiveUrl.isEmpty && cleanActiveUrl == cleanDepotUrl)
             || (cleanActiveUrl.isEmpty && !liveSub.activeDepotName.isEmpty && liveSub.activeDepotName == depot.name)
@@ -1065,12 +1074,44 @@ public final class AppStateStore {
         if isCurrentlyLoaded {
             return visiblePool.filter { $0.subscriptionId == option.subscriptionId }
         }
+        return []
+    }
 
-        let cacheKey = Self.depotSwitchCacheKey(subscriptionId: option.subscriptionId, depotUrl: cleanDepotUrl)
+    /// Read-only sub-depot site peek that populates `cachedDepotSwitchByKey` without mutating
+    /// persisted subscriptions, `activeSite`, script hosts, or broadcasting `.marcoStateDidChange`.
+    public func peekSitesInDepotOption(_ option: SelectableDepotOption) async -> [CmsSite] {
+        let alreadyLoaded = sitesInDepotOption(option)
+        if !alreadyLoaded.isEmpty {
+            return alreadyLoaded
+        }
+        guard let depot = option.depot else { return [] }
+        let sub = option.subscription
+        let effectiveWarehouse = sub.warehouseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? sub.url
+            : sub.warehouseUrl
+        let cleanDepotUrl = depot.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDepotUrl.isEmpty else { return [] }
+        let cacheKey = Self.depotSwitchCacheKey(subscriptionId: sub.id, depotUrl: cleanDepotUrl)
         if let cached = cachedDepotSwitchByKey[cacheKey] {
             return cached.sites.filter { $0.isEffectivelyPrivate == isPrivacySpaceUnlocked }
         }
-        return []
+        guard let resolved = try? await cmsClient.resolveDepotSwitch(
+            depot,
+            existingDepots: sub.depots,
+            warehouseUrl: effectiveWarehouse,
+            defaultGroup: sub.group,
+            isPrivate: sub.isEffectivelyPrivate,
+            subscriptionId: sub.id,
+            maxRequests: 4,
+            totalTimeoutSeconds: 3.5,
+            perRequestTimeoutSeconds: 2.5,
+            concurrentUaRace: true
+        ) else {
+            return []
+        }
+        let sites = resolved.config.availableSites
+        cachedDepotSwitchByKey[cacheKey] = (resolved: resolved, sites: sites)
+        return sites.filter { $0.isEffectivelyPrivate == isPrivacySpaceUnlocked }
     }
 
     /// Activates `option` (using instant 0ms sub-depot cache when available, or fetching via 5.0s concurrent UA race)

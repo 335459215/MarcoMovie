@@ -4563,27 +4563,12 @@ public final class VideoDetailViewController: UIViewController,
         #endif
 
         let cleanApi = activeSite.api.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isKnownInLoadedDepot: Bool = {
-            guard !cleanApi.isEmpty else { return false }
-            let options = store.allSelectableDepotOptions()
-            guard !options.isEmpty else { return true }
-            return options.contains { opt in
-                store.sitesInDepotOption(opt).contains {
-                    $0.key == activeSite.key && !$0.api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                }
-            }
-        }()
-        if let hist = autoResumeHistory, (cleanApi.isEmpty || (!hist.subscriptionId.isEmpty && !isKnownInLoadedDepot)) {
+        if let hist = autoResumeHistory, cleanApi.isEmpty {
             let reResolved = store.resolveSiteForWatchHistory(hist)
             let reResolvedApi = reResolved.api.trimmingCharacters(in: .whitespacesAndNewlines)
             let reResolvedDepot = store.activeDepotOption(for: reResolved)
-            let reResolvedInLoadedDepot = reResolvedDepot.map { opt in
-                store.sitesInDepotOption(opt).contains {
-                    $0.key == reResolved.key && !$0.api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                }
-            } ?? false
 
-            if !reResolvedApi.isEmpty && (hist.subscriptionId.isEmpty || reResolvedInLoadedDepot || store.allSelectableDepotOptions().isEmpty) {
+            if !reResolvedApi.isEmpty {
                 if let opt = reResolvedDepot {
                     selectedDepotOptionId = opt.id
                 }
@@ -4592,7 +4577,11 @@ public final class VideoDetailViewController: UIViewController,
                 activeSourceId = ref.id
                 _ = recordSourceIntoDepotPools(ref, preferredDepotOptionId: reResolvedDepot?.id, insertAtFront: true)
             } else if !hist.subscriptionId.isEmpty {
-                let candidateDepots = store.allSelectableDepotOptions().filter { $0.subscriptionId == hist.subscriptionId }
+                let candidateDepots = Array(
+                    store.allSelectableDepotOptions()
+                        .filter { $0.subscriptionId == hist.subscriptionId }
+                        .prefix(8)
+                )
                 if !candidateDepots.isEmpty {
                     detailTask?.cancel()
                     detailTask = Task { @MainActor [weak self] in
@@ -4601,9 +4590,9 @@ public final class VideoDetailViewController: UIViewController,
                         var matchedSite: CmsSite?
                         for candidate in candidateDepots {
                             guard !Task.isCancelled else { return }
-                            let loadedSites = (try? await self.store.activateDepotOption(candidate)) ?? self.store.sitesInDepotOption(candidate)
+                            let loadedSites = await self.store.peekSitesInDepotOption(candidate)
                             if let exact = self.store.storage.resolveHistorySite(for: hist, in: loadedSites),
-                               loadedSites.contains(where: { $0.key == exact.key && !$0.api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                               !exact.api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             {
                                 matchedDepot = candidate
                                 matchedSite = exact
@@ -4633,11 +4622,11 @@ public final class VideoDetailViewController: UIViewController,
                         }
                     }
                     return
-                } else if cleanApi.isEmpty {
+                } else {
                     resolveCuratedOrDoubanAcrossSites()
                     return
                 }
-            } else if cleanApi.isEmpty {
+            } else {
                 resolveCuratedOrDoubanAcrossSites()
                 return
             }

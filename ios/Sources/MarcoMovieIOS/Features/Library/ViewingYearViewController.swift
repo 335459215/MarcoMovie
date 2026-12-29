@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 // Marco Movie iOS — Multi-Period Viewing Report (周 / 月 / 季 / 年) & AI Favorite Genre Taste Recommender
 
+import CoreText
 import MarcoIOSCore
 import UIKit
 
@@ -45,7 +46,9 @@ private final class ViewingPeriodBarChart: UIControl {
         isAccessibilityElement = true
         accessibilityTraits = .adjustable
         accessibilityLabel = "观影时长分布"
-        heightAnchor.constraint(equalToConstant: 118).isActive = true
+        let chartHeight = heightAnchor.constraint(equalToConstant: 118)
+        chartHeight.priority = UILayoutPriority(999)
+        chartHeight.isActive = true
     }
 
     @available(*, unavailable)
@@ -80,6 +83,8 @@ private final class ViewingPeriodBarChart: UIControl {
         labelLayers.removeAll()
 
         let scale = UIScreen.main.scale
+        let uiFont = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        let ctFont = CTFontCreateWithFontDescriptor(uiFont.fontDescriptor as CTFontDescriptor, 10, nil)
         for _ in values.indices {
             let bar = CAShapeLayer()
             layer.addSublayer(bar)
@@ -88,7 +93,7 @@ private final class ViewingPeriodBarChart: UIControl {
             let txt = CATextLayer()
             txt.contentsScale = max(scale, 2.0)
             txt.alignmentMode = .center
-            txt.font = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+            txt.font = ctFont
             txt.fontSize = 10
             layer.addSublayer(txt)
             labelLayers.append(txt)

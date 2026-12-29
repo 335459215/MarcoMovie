@@ -1199,11 +1199,18 @@ public final class MarcoRollingNumberView: UIView {
         valueLabel.textColor = textColor
         valueLabel.textAlignment = .center
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        valueLabel.setContentHuggingPriority(.required, for: .vertical)
 
         suffixLabel.font = suffixFont
         suffixLabel.textColor = suffixColor
         suffixLabel.isHidden = true
         suffixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        suffixLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        suffixLabel.setContentHuggingPriority(.required, for: .vertical)
+
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
 
         rowStack.translatesAutoresizingMaskIntoConstraints = false
         rowStack.axis = .horizontal
@@ -1262,6 +1269,8 @@ public final class MarcoRollingNumberView: UIView {
 
 /// Liquid Glass capsule segmented control with physical spring sliding indicator.
 public final class MarcoGlassSegmentedBar: UIControl {
+    public static let preferredHeight: CGFloat = 38
+
     private let trackView = UIView()
     private let thumbView = UIView()
     private var segmentButtons: [UIButton] = []
@@ -1270,6 +1279,10 @@ public final class MarcoGlassSegmentedBar: UIControl {
 
     public private(set) var selectedIndex: Int = 0
     public var onSelectionChanged: ((Int) -> Void)?
+
+    public override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: Self.preferredHeight)
+    }
 
     public init(titles: [String]) {
         self.titles = titles
@@ -1284,6 +1297,9 @@ public final class MarcoGlassSegmentedBar: UIControl {
     }
 
     private func setup() {
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+
         trackView.translatesAutoresizingMaskIntoConstraints = false
         trackView.backgroundColor = MarcoColors.subtleFill
         trackView.applyContinuousCorners(12)
@@ -1299,12 +1315,15 @@ public final class MarcoGlassSegmentedBar: UIControl {
         thumbView.applyHairlineBorder(color: MarcoColors.elevatedHairline)
         trackView.addSubview(thumbView)
 
+        let fixedHeight = heightAnchor.constraint(equalToConstant: Self.preferredHeight)
+        fixedHeight.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
             trackView.topAnchor.constraint(equalTo: topAnchor),
             trackView.leadingAnchor.constraint(equalTo: leadingAnchor),
             trackView.trailingAnchor.constraint(equalTo: trailingAnchor),
             trackView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
+            fixedHeight,
         ])
 
         rebuildButtons()
@@ -1434,6 +1453,8 @@ public final class MarcoAsyncActionPillButton: UIControl {
     private func setup() {
         isAccessibilityElement = true
         accessibilityTraits = .button
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
         backgroundColor = accentColor.withAlphaComponent(0.14)
         applyContinuousCorners(16)
         applyHairlineBorder(color: accentColor.withAlphaComponent(0.32))
@@ -1466,8 +1487,12 @@ public final class MarcoAsyncActionPillButton: UIControl {
         stack.addArrangedSubview(titleLabel)
         addSubview(stack)
 
+        let preferredHeight = heightAnchor.constraint(equalToConstant: 34)
+        preferredHeight.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            preferredHeight,
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 7),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),

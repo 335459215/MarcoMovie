@@ -10888,8 +10888,171 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             )
         }
     }
+
+    func testSim35_FavoritesHistoryHubGeometryMineRowSyncViewingReportChartAndSwift6Isolation() async throws {
+        let (_, isPad, wantLandscape) = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let originalStyle = window.overrideUserInterfaceStyle
+        let store = AppStateStore.shared
+        let origDemo = store.isSimulatorDemoMode
+        let tempSubId = "sim35_temp_pub_sub"
+        let scopedSiteKey = CmsSite.canonicalScopedKey(rawKey: "sim35_vod", subscriptionId: tempSubId)
+
+        defer {
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim35_vid_1", pruneViewingJournal: true)
+            store.storage.removeSubscription(id: tempSubId)
+            store.reloadConfig(postNotification: false)
+            window.overrideUserInterfaceStyle = originalStyle
+            store.isSimulatorDemoMode = origDemo
+            if let originalRoot = originalRoot {
+                window.rootViewController = originalRoot
+                window.makeKeyAndVisible()
+            }
+        }
+
+        // 1. FavoritesHistoryHubViewController top MarcoGlassSegmentedBar must lock at 38pt (never stretch full-screen)
+        store.isSimulatorDemoMode = true
+        let hubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .favorites)
+        let hubNav = UINavigationController(rootViewController: hubVC)
+        _ = await mountInWindow(hubNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        hubVC.view.layoutIfNeeded()
+
+        XCTAssertEqual(
+            hubVC.segmentedBarFrameForTesting.height,
+            38.0,
+            accuracy: 1.5,
+            "MarcoGlassSegmentedBar must stay compact at 38pt in FavoritesHistoryHubViewController"
+        )
+        XCTAssertEqual(
+            hubVC.segmentedHeaderFrameForTesting.height,
+            44.0,
+            accuracy: 1.5,
+            "Segmented header container must stay compact at 44pt"
+        )
+        XCTAssertGreaterThanOrEqual(
+            hubVC.collectionViewFrameForTesting.height,
+            200.0,
+            "Favorites/History collectionView must occupy remaining viewport height below the 44pt header"
+        )
+        XCTAssertGreaterThanOrEqual(
+            hubVC.collectionViewFrameForTesting.minY,
+            hubVC.segmentedHeaderFrameForTesting.maxY - 1.0
+        )
+
+        hubVC.selectHubSegment(.history, animated: true)
+        await settle(seconds: 0.20)
+        window.layoutIfNeeded()
+        hubVC.view.layoutIfNeeded()
+        XCTAssertEqual(hubVC.currentSegmentForTesting, .history)
+        XCTAssertEqual(hubVC.segmentedBarFrameForTesting.height, 38.0, accuracy: 1.5)
+        XCTAssertGreaterThanOrEqual(hubVC.collectionViewFrameForTesting.height, 200.0)
+
+        // 2. Swift 6 SE-0423 background OperationQueue / XPC callback isolation checks (SpatialPosterImageView + SeriesCalendar)
+        let posterRenderer = UIGraphicsImageRenderer(size: CGSize(width: 260, height: 390))
+        let syntheticPoster = posterRenderer.image { ctx in
+            UIColor(red: 0.14, green: 0.22, blue: 0.38, alpha: 1.0).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 260, height: 390))
+            UIColor(red: 0.88, green: 0.72, blue: 0.56, alpha: 1.0).setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 90, y: 70, width: 80, height: 95))
+            ctx.fill(CGRect(x: 70, y: 170, width: 120, height: 180))
+        }
+        let spatialHostVC = UIViewController()
+        let spatialView = SpatialPosterImageView(frame: CGRect(x: 20, y: 60, width: 240, height: 360))
+        spatialHostVC.view.addSubview(spatialView)
+        _ = await mountInWindow(spatialHostVC, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        window.layoutIfNeeded()
+        spatialView.image = syntheticPoster
+        spatialView.applyDepth(CGPoint(x: 3.2, y: 2.2))
+        XCTAssertTrue(spatialView.hasAttemptedMatteForTesting, "Non-zero tilt on >=200px poster in window must enqueue background matte")
+        await settle(seconds: 0.45)
+
+        store.isSimulatorDemoMode = false
+        if store.isPrivacySpaceUnlocked {
+            store.lockPrivacySpace()
+        }
+        SeriesCalendar.shared.reconcileNowOrDebounced(store, delaySeconds: 0)
+        await settle(seconds: 0.25)
+
+        // 3. LibraryViewController ("我的") committedCenterRows sync under real non-demo history + downloads mutation
+        let rawSubJson = """
+        {"sites":[{"key":"sim35_vod","name":"Sim35测试源","type":1,"api":"https://sim35.invalid/api.php/provide/vod/"}]}
+        """
+        _ = try store.storage.upsertSubscription(
+            id: tempSubId,
+            name: "Sim35公开源",
+            url: "https://sim35.invalid/sub.json",
+            rawContent: rawSubJson,
+            isPrivate: false,
+            enabled: true
+        )
+        store.reloadConfig(postNotification: false)
+
+        let mineVC = LibraryViewController(store: store)
+        let mineNav = UINavigationController(rootViewController: mineVC)
+        _ = await mountInWindow(mineNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        let initialRows = mineVC.tableViewForTesting.numberOfRows(inSection: 2)
+
+        let simHist = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim35_vid_1",
+            title: "星际穿越测试片",
+            line: "蓝光专线",
+            lineId: "bd1",
+            episode: "正片",
+            subscriptionId: tempSubId,
+            sourceKey: "sim35_vod",
+            sourceApi: "https://sim35.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 60_000,
+            duration: 3_600_000,
+            updated: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        store.storage.upsertWatchHistory(simHist)
+        NotificationCenter.default.post(name: .marcoDownloadsDidChange, object: nil)
+        window.layoutIfNeeded()
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(mineVC.tableViewForTesting.numberOfRows(inSection: 2), max(initialRows, 3))
+
+        // 4. ViewingYearViewController real non-zero journal renders CTFont CATextLayer bar chart & 38pt period bar
+        store.storage.recordViewing(
+            simHist,
+            credits: ViewingCredits(workID: simHist.key, genres: ["科幻", "冒险"], actors: ["马修"], directors: ["诺兰"]),
+            milliseconds: 60_000,
+            ending: Date(),
+            config: store.config
+        )
+        store.storage.recordViewing(
+            simHist,
+            credits: ViewingCredits(workID: simHist.key, genres: ["科幻", "冒险"], actors: ["马修"], directors: ["诺兰"]),
+            milliseconds: 60_000,
+            ending: Date().addingTimeInterval(-65),
+            config: store.config
+        )
+        let reportVC = ViewingYearViewController(store: store, initialGranularity: .week, autoRunAiAnalysis: false)
+        let reportNav = UINavigationController(rootViewController: reportVC)
+        _ = await mountInWindow(reportNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.30)
+        window.layoutIfNeeded()
+        reportVC.tableView.layoutIfNeeded()
+        XCTAssertEqual(reportVC.tableView.numberOfSections, 5)
+        if let heroCell = reportVC.tableView.cellForRow(at: IndexPath(row: 0, section: 0)) {
+            heroCell.layoutIfNeeded()
+            if let periodSeg = findView(accessibilityIdentifier: "marco.glass_segment.0", in: heroCell)?.superview?.superview {
+                XCTAssertEqual(periodSeg.bounds.height, 38.0, accuracy: 1.5)
+            }
+        }
+    }
 }
 #endif
+
 
 
 
