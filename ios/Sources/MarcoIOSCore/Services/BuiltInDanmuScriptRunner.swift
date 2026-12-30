@@ -711,7 +711,17 @@ public final class BuiltInDanmuScriptRunner: @unchecked Sendable {
                     break;
                 }
                 var inflatedB64 = "";
-                try { inflatedB64 = zlibInflate("zlib", res.content); } catch (_) { inflatedB64 = ""; }
+                try {
+                    inflatedB64 = zlibInflate("inflate", res.content);
+                } catch (_) {
+                    globalThis.__drpyUnsupported = null;
+                    try {
+                        inflatedB64 = zlibInflate("inflateRaw", res.content);
+                    } catch (_2) {
+                        globalThis.__drpyUnsupported = null;
+                        inflatedB64 = "";
+                    }
+                }
                 if (!inflatedB64) continue;
                 var xml = b64ToUtf8(inflatedB64);
                 if (!xml) continue;
