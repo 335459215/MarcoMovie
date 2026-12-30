@@ -8820,12 +8820,15 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
                     transientFailureBox?.markTransientFailure()
                     return nil
                 }
-                let cdnPath = Self.rewriteTmdbLogoPathForCdn(path)
+                let isAbsoluteUrl = path.lowercased().hasPrefix("https://") || path.lowercased().hasPrefix("http://")
+                let cdnPath = isAbsoluteUrl ? path : Self.rewriteTmdbLogoPathForCdn(path)
                 guard !cdnPath.isEmpty else { continue }
 
                 // Prioritize fast w500 ClearLogo first, falling back to original if w500 fails.
-                let rawW500Url = "https://image.tmdb.org/t/p/w500\(cdnPath)"
-                let effectiveW500Url = coordinator.normalizeTmdbImageUrl(rawW500Url, preferredSize: .card)
+                let rawW500Url = isAbsoluteUrl ? cdnPath : "https://image.tmdb.org/t/p/w500\(cdnPath)"
+                let effectiveW500Url = isAbsoluteUrl
+                    ? cdnPath
+                    : coordinator.normalizeTmdbImageUrl(rawW500Url, preferredSize: .card)
 
                 var fetchedData: Data?
                 var effectiveUrl = effectiveW500Url
@@ -8845,7 +8848,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
                 {
                     fetchedData = data500
                     effectiveUrl = effectiveW500Url
-                } else if !Task.isCancelled, coordinator.isImageLikelyReachable() {
+                } else if !isAbsoluteUrl, !Task.isCancelled, coordinator.isImageLikelyReachable() {
                     let remainingForOrig = downloadBudget - (CFAbsoluteTimeGetCurrent() - downloadStart)
                     if remainingForOrig >= 0.15 {
                         let rawOriginalUrl = "https://image.tmdb.org/t/p/original\(cdnPath)"

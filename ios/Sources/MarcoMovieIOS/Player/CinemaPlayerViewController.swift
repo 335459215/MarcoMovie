@@ -231,6 +231,8 @@ public final class CinemaPlayerViewController: UIViewController,
     private var danmuSettings = DanmuSettings()
     private var cachedFongmiDanmuCandidates: [DanmuFongmiCandidate] = []
     private var activeFongmiCandidateUrl: String?
+    private var cachedScriptDanmuCandidates: [AiDanmuHuntCandidate] = []
+    private var activeScriptDanmuCandidateId: String?
     private var audioTracks: [MarcoMediaTrack] = []
     private var subtitleTracks: [MarcoMediaTrack] = []
     private var availableExternalSubtitles: [ExternalSubtitleTrack] = []
@@ -2356,7 +2358,10 @@ public final class CinemaPlayerViewController: UIViewController,
         // 1. Danmaku view placement: strictly below 16:9 stage in Portrait Cinema,
         //    and strictly bounded inside `stageContainer` (`topCinemaPaneRect`) in Tabletop / Landscape.
         let targetDanmakuHost: UIView = isPortraitHorizontalStage ? portraitSubtitleDanmakuDeck : stageContainer
-        let targetDanmakuTop: CGFloat = isHudVisible ? (resolvedSnapshot.isDuoTabletop ? 58 : 88) : 12
+        let targetDanmakuTop: CGFloat = 12
+        danmakuView.topHudOcclusionInset = isPortraitHorizontalStage
+            ? 0
+            : (isHudVisible ? (resolvedSnapshot.isDuoTabletop ? 42 : 68) : 0)
         if danmakuView.superview !== targetDanmakuHost || danmakuConstraints.isEmpty {
             NSLayoutConstraint.deactivate(danmakuConstraints)
             danmakuConstraints.removeAll()
@@ -4906,6 +4911,8 @@ public final class CinemaPlayerViewController: UIViewController,
         currentResolvedDanmakuUrls = []
         cachedFongmiDanmuCandidates = []
         activeFongmiCandidateUrl = nil
+        cachedScriptDanmuCandidates = []
+        activeScriptDanmuCandidateId = nil
         danmakuView.clear()
         currentTrackSpec = MediaTrackSpec()
         playbackSession.activeTrackSpec = currentTrackSpec
@@ -7110,7 +7117,7 @@ public final class CinemaPlayerViewController: UIViewController,
             syncMpvPipPlaybackSnapshot()
         }
         playbackSession.reportEmbyProgress(positionMs: clamped, isPaused: !isPlaying, eventName: "Seek", force: true)
-        danmakuView.updatePlaybackTime(ms: clamped, isPlaying: isPlaying)
+        danmakuView.handleSeek(toMs: clamped, isPlaying: isPlaying)
         updateScrubberUI()
         scheduleHudAutoHide()
     }
@@ -7701,6 +7708,10 @@ public final class CinemaPlayerViewController: UIViewController,
         let totalEpisodes = currentLine()?.episodes.count ?? 1
         let videoHeaders = currentResolvedHeaders
         let title = context.video.title
+        let year = context.video.year
+        let isPrivate = context.isPrivate || AppStateStore.shared.isPrivacySpaceUnlocked || (context.site?.isEffectivelyPrivate ?? false)
+        let aiService = AppStateStore.shared.aiService
+        let canUseBuiltInScripts = !isPrivate && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let badge = EpisodeScraperService.parseEpisodeBadges(name: episodeLabel)
         let epNum = badge.episodeNumber ?? (currentEpisodeIndex + 1)
         let durationSec = Int(max(0, currentDurationMs / 1000))
@@ -7714,9 +7725,9 @@ public final class CinemaPlayerViewController: UIViewController,
             }
         }
 
-        guard !sourceCandidates.isEmpty || !effectiveServerOrigins.isEmpty else {
+        guard !sourceCandidates.isEmpty || !effectiveServerOrigins.isEmpty || canUseBuiltInScripts else {
             if userInitiated {
-                showToast("未配置弹幕网关，可在弹幕菜单接入 danmu_api 或开启 AI 智能找弹幕")
+                showToast(isPrivate ? "隐私空间已硬性禁用外部弹幕联网检索" : "未配置弹幕网关，可在弹幕菜单接入 danmu_api 或开启 AI 智能找弹幕")
             }
             return
         }
@@ -7988,6 +7999,66 @@ public final class CinemaPlayerViewController: UIViewController,
                             }
                             return
                         }
+                    }
+                }
+            }
+
+            // Priority 3: Built-in multi-platform QuickJS danmaku scripts (Tencent / iQiyi / MangoTV / Bilibili)
+            if canUseBuiltInScripts && !Task.isCancelled {
+                let liveDurationSec = await MainActor.run { [weak self] in
+                    Int(max(0, (self?.currentDurationMs ?? 0) / 1000))
+                }
+                let effectiveDurationSec = liveDurationSec > 0 ? liveDurationSec : durationSec
+                let hunter = AiSmartDanmuHunterService(
+                    aiService: aiService,
+                    danmuService: self.danmuService
+                )
+                if let scriptResult = try? await hunter.huntAndMountWithBuiltInScriptsOnly(
+                    rawTitle: title,
+                    episodeIndex: epNum,
+                    episodeName: episodeLabel,
+                    year: year,
+                    videoDurationSeconds: effectiveDurationSec,
+                    settings: settings,
+                    isPrivateSpace: isPrivate
+                ), !Task.isCancelled {
+                    if !scriptResult.candidates.isEmpty {
+                        await MainActor.run { [weak self] in
+                            guard let self = self,
+                                  !Task.isCancelled,
+                                  !self.isDismissing,
+                                  self.danmuLoadGeneration == expectedDanmuGeneration
+                            else { return }
+                            self.cachedScriptDanmuCandidates = scriptResult.candidates
+                            self.activeScriptDanmuCandidateId = scriptResult.selectedCandidate?.id
+                            self.scheduleLegacyMenuUpdateIfNeeded([.danmuSubtitle])
+                        }
+                    }
+                    if !scriptResult.comments.isEmpty {
+                        let prepared = await Self.prepareDanmuCommentsOffMain(
+                            scriptResult.comments,
+                            blockRules: settings.blockRules
+                        )
+                        if Task.isCancelled { return }
+                        await MainActor.run { [weak self] in
+                            guard let self = self,
+                                  !Task.isCancelled,
+                                  !self.isDismissing,
+                                  self.danmuLoadGeneration == expectedDanmuGeneration,
+                                  self.danmuSettings.enabled,
+                                  self.danmakuView.isDanmakuEnabled
+                            else { return }
+                            self.danmakuView.applySettings(self.danmuSettings)
+                            self.danmakuView.loadPrepared(comments: prepared)
+                            self.danmakuView.setPaused(!self.isPlaying)
+                            self.danmakuView.updatePlaybackTime(
+                                ms: self.currentPositionMs,
+                                isPlaying: self.isPlaying,
+                                playbackRate: self.currentRate
+                            )
+                            self.showToast(scriptResult.sourceSummary)
+                        }
+                        return
                     }
                 }
             }
@@ -8883,24 +8954,43 @@ public final class CinemaPlayerViewController: UIViewController,
             self?.handleDanmakuToggleTapped()
         }
         var danmuChildren: [UIMenuElement] = [toggleAction]
+        let isEffectivelyPrivate = context.isPrivate || AppStateStore.shared.isPrivacySpaceUnlocked || (context.site?.isEffectivelyPrivate ?? false)
         if !context.isLive && !context.demoPreviewMode {
-            if hasSourceDanmaku || hasDanmuApi {
-                let reloadAction = UIAction(
-                    title: hasSourceDanmaku ? "重新匹配并加载弹幕" : "从聚合网关重新匹配弹幕",
-                    image: MarcoSymbols.image("arrow.clockwise", pointSize: 14)
-                ) { [weak self] _ in
-                    guard let self = self else { return }
-                    if !self.danmakuView.isDanmakuEnabled {
-                        self.danmakuView.isDanmakuEnabled = true
-                        self.danmuSettings.enabled = true
-                        self.storage.saveDanmuSettings(self.danmuSettings)
-                        self.refreshDanmakuButtonAppearance()
-                        self.scheduleLegacyMenuUpdateIfNeeded([.danmuSubtitle])
-                    }
-                    self.showToast("正在匹配并拉取弹幕…")
-                    self.fetchDanmakuForCurrentEpisode(userInitiated: true)
+            let reloadAction = UIAction(
+                title: (hasSourceDanmaku || isEffectivelyPrivate)
+                    ? "重新匹配并加载弹幕"
+                    : (hasDanmuApi ? "从聚合网关重新匹配弹幕" : "从内置多平台脚本重新匹配弹幕"),
+                image: MarcoSymbols.image("arrow.clockwise", pointSize: 14)
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                if !self.danmakuView.isDanmakuEnabled {
+                    self.danmakuView.isDanmakuEnabled = true
+                    self.danmuSettings.enabled = true
+                    self.storage.saveDanmuSettings(self.danmuSettings)
+                    self.refreshDanmakuButtonAppearance()
+                    self.scheduleLegacyMenuUpdateIfNeeded([.danmuSubtitle])
                 }
-                danmuChildren.append(reloadAction)
+                self.showToast("正在匹配并拉取弹幕…")
+                self.fetchDanmakuForCurrentEpisode(userInitiated: true)
+            }
+            danmuChildren.append(reloadAction)
+            if !isEffectivelyPrivate && !cachedScriptDanmuCandidates.isEmpty {
+                let scriptActions = cachedScriptDanmuCandidates.prefix(16).map { cand in
+                    let epPart = cand.episodeTitle.isEmpty ? "" : " · \(cand.episodeTitle)"
+                    return UIAction(
+                        title: "[\(cand.sourceKind.labelZh)] \(cand.animeTitle)\(epPart)",
+                        image: MarcoSymbols.image("bolt.horizontal.circle", pointSize: 13),
+                        state: activeScriptDanmuCandidateId == cand.id ? .on : .off
+                    ) { [weak self] _ in
+                        self?.selectBuiltInScriptDanmuCandidate(cand)
+                    }
+                }
+                let scriptMenu = UIMenu(
+                    title: "切换内置脚本弹幕源（\(cachedScriptDanmuCandidates.count)）",
+                    image: MarcoSymbols.image("bolt.horizontal.circle", pointSize: 14),
+                    children: scriptActions
+                )
+                danmuChildren.append(scriptMenu)
             }
             if !cachedFongmiDanmuCandidates.isEmpty {
                 let platformActions = cachedFongmiDanmuCandidates.prefix(16).map { cand in
@@ -12025,13 +12115,9 @@ public final class CinemaPlayerViewController: UIViewController,
 
     private func triggerAiSmartDanmuHunt() {
         guard !context.isLive else { return }
-        if context.isPrivate {
+        let isPrivate = context.isPrivate || AppStateStore.shared.isPrivacySpaceUnlocked || (context.site?.isEffectivelyPrivate ?? false)
+        if isPrivate {
             showToast("隐私空间已硬性禁用外部 AI 联网请求")
-            return
-        }
-        guard AppStateStore.shared.isAiLabUnlocked else {
-            pendingAiQuickAction = .huntAndMountDanmu
-            promptAiLabPasscodeInPlayer(pendingAction: .huntAndMountDanmu)
             return
         }
         let title = context.video.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -12040,16 +12126,17 @@ public final class CinemaPlayerViewController: UIViewController,
             return
         }
 
+        let isLabUnlocked = AppStateStore.shared.isAiLabUnlocked
         let expectedDanmuGeneration = invalidateInFlightDanmuTasks()
-        showToast("AI 智能弹幕猎手正在搜索弹幕…")
+        showToast(isLabUnlocked ? "AI + 内置多平台脚本正在搜索弹幕…" : "内置多平台脚本正在搜索弹幕…")
 
         let epName = currentEpisode()?.name ?? ""
         let epBadge = EpisodeScraperService.parseEpisodeBadges(name: epName)
         let epIndex = epBadge.episodeNumber ?? (currentEpisodeIndex + 1)
         let year = context.video.year
+        let durationSec = Int(max(0, currentDurationMs / 1000))
         self.danmuSettings = storage.danmuSettings()
         let settings = danmuSettings
-        let isPrivate = context.isPrivate
         let hunter = AiSmartDanmuHunterService(
             aiService: AppStateStore.shared.aiService,
             danmuService: danmuService
@@ -12058,15 +12145,29 @@ public final class CinemaPlayerViewController: UIViewController,
         aiDanmuHuntTask = Task { [weak self] in
             guard let self = self else { return }
             do {
-                let result = try await hunter.huntAndMountComments(
-                    rawTitle: title,
-                    episodeIndex: epIndex,
-                    episodeName: epName,
-                    year: year,
-                    settings: settings,
-                    includePublicFallback: true,
-                    isPrivateSpace: isPrivate
-                )
+                let result: AiDanmuHuntResult
+                if isLabUnlocked {
+                    result = try await hunter.huntAndMountComments(
+                        rawTitle: title,
+                        episodeIndex: epIndex,
+                        episodeName: epName,
+                        year: year,
+                        videoDurationSeconds: durationSec,
+                        settings: settings,
+                        includePublicFallback: true,
+                        isPrivateSpace: isPrivate
+                    )
+                } else {
+                    result = try await hunter.huntAndMountWithBuiltInScriptsOnly(
+                        rawTitle: title,
+                        episodeIndex: epIndex,
+                        episodeName: epName,
+                        year: year,
+                        videoDurationSeconds: durationSec,
+                        settings: settings,
+                        isPrivateSpace: isPrivate
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 let prepared = await Self.prepareDanmuCommentsOffMain(
                     result.comments,
@@ -12079,6 +12180,11 @@ public final class CinemaPlayerViewController: UIViewController,
                           !self.isDismissing,
                           self.danmuLoadGeneration == expectedDanmuGeneration
                     else { return }
+                    if !result.candidates.isEmpty {
+                        self.cachedScriptDanmuCandidates = result.candidates
+                        self.activeScriptDanmuCandidateId = result.selectedCandidate?.id
+                        self.scheduleLegacyMenuUpdateIfNeeded([.danmuSubtitle])
+                    }
                     if !result.comments.isEmpty {
                         if !self.danmakuView.isDanmakuEnabled {
                             self.danmakuView.isDanmakuEnabled = true
@@ -12112,7 +12218,74 @@ public final class CinemaPlayerViewController: UIViewController,
                           self.danmuLoadGeneration == expectedDanmuGeneration
                     else { return }
                     MarcoHaptics.error()
-                    self.showToast("AI 找弹幕失败：\(AiService.redactSecret(error.localizedDescription))")
+                    self.showToast("找弹幕失败：\(AiService.redactSecret(error.localizedDescription))")
+                }
+            }
+        }
+    }
+
+    private func selectBuiltInScriptDanmuCandidate(_ candidate: AiDanmuHuntCandidate) {
+        let isPrivate = context.isPrivate || AppStateStore.shared.isPrivacySpaceUnlocked || (context.site?.isEffectivelyPrivate ?? false)
+        guard !context.isLive, !isPrivate else { return }
+        let expectedDanmuGeneration = invalidateInFlightDanmuTasks()
+        showToast("正在加载 \(candidate.sourceKind.labelZh) 弹幕…")
+        let durationSec = Int(max(0, currentDurationMs / 1000))
+        self.danmuSettings = storage.danmuSettings()
+        let settings = danmuSettings
+        let hunter = AiSmartDanmuHunterService(
+            aiService: AppStateStore.shared.aiService,
+            danmuService: danmuService
+        )
+
+        aiDanmuHuntTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let comments = try await hunter.fetchCommentsForManualSelection(
+                    candidate: candidate,
+                    videoDurationSeconds: durationSec,
+                    settings: settings,
+                    isPrivateSpace: isPrivate
+                )
+                guard !Task.isCancelled else { return }
+                let prepared = await Self.prepareDanmuCommentsOffMain(
+                    comments,
+                    blockRules: settings.blockRules
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self = self,
+                          !Task.isCancelled,
+                          !self.isDismissing,
+                          self.danmuLoadGeneration == expectedDanmuGeneration
+                    else { return }
+                    guard !comments.isEmpty else {
+                        self.showToast("该弹幕源未返回有效弹幕")
+                        return
+                    }
+                    self.activeScriptDanmuCandidateId = candidate.id
+                    if !self.danmakuView.isDanmakuEnabled {
+                        self.danmakuView.isDanmakuEnabled = true
+                        self.danmuSettings.enabled = true
+                        self.storage.saveDanmuSettings(self.danmuSettings)
+                        self.refreshDanmakuButtonAppearance()
+                    }
+                    self.danmakuView.applySettings(self.danmuSettings)
+                    self.danmakuView.loadPrepared(comments: prepared)
+                    self.danmakuView.setPaused(!self.isPlaying)
+                    self.danmakuView.updatePlaybackTime(
+                        ms: self.currentPositionMs,
+                        isPlaying: self.isPlaying,
+                        playbackRate: self.currentRate
+                    )
+                    self.scheduleLegacyMenuUpdateIfNeeded([.danmuSubtitle])
+                    MarcoHaptics.success()
+                    self.showToast("已切换至\(candidate.sourceKind.labelZh)（\(comments.count) 条）")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.showToast("切换弹幕源失败：\(AiService.redactSecret(error.localizedDescription))")
                 }
             }
         }
@@ -13961,7 +14134,8 @@ public final class CinemaPlayerViewController: UIViewController,
             effectiveSize: view.bounds.size
         )
         if !isPortraitHorizontalStage {
-            let targetDanmakuTop: CGFloat = isTabletop ? 12 : (effectiveHudVisible ? 88 : 12)
+            danmakuView.topHudOcclusionInset = effectiveHudVisible ? (isTabletop ? 42 : 68) : 0
+            let targetDanmakuTop: CGFloat = 12
             if let danmakuTop = danmakuTopConstraint, abs(danmakuTop.constant - targetDanmakuTop) > 0.5 {
                 danmakuTop.constant = targetDanmakuTop
                 if !danmakuView.isHidden {

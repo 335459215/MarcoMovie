@@ -31,17 +31,154 @@
 #define GL_HALF_FLOAT 0x140B
 #endif
 
-// Quad-buffered IOSurface ring (1 OpenGL ES write slot + 1 latest DisplayLink-pending slot +
-// up to 2 in-flight Metal GPU slots) with per-slot in-use tracking so high-FPS speed-up playback
-// (e.g. 60FPS @ 1.5x-3.0x) never overwrites a CVPixelBuffer while Metal is sampling it.
-static const int kMpvRingSlots = 4;
+// 6-slot IOSurface ring (1 OpenGL ES write slot + 1 leased latestPixelBuffer slot +
+// 1 DisplayLink-pending slot + up to 3 in-flight Metal GPU slots) with per-slot in-use tracking
+// so pause/resize/EDR re-blits and high-FPS playback never overwrite a CVPixelBuffer in flight.
+static const int kMpvRingSlots = 6;
 static int kMpvRenderQueueKey = 0;
+
+static thread_local bool g_mmSuppressGLCallsOnCurrentThread = false;
+
+namespace {
+struct MMSuppressGLCallsScope {
+    bool previous;
+    MMSuppressGLCallsScope() : previous(g_mmSuppressGLCallsOnCurrentThread) {
+        g_mmSuppressGLCallsOnCurrentThread = true;
+    }
+    ~MMSuppressGLCallsScope() {
+        g_mmSuppressGLCallsOnCurrentThread = previous;
+    }
+};
+} // namespace
+
+// iOS ARM64 libGLESv2.dylib dereferences a NULL thread-local EAGL dispatch pointer (EXC_BAD_ACCESS)
+// if gl* teardown functions are invoked while [EAGLContext currentContext] == nil, whereas binding
+// EAGLContext in .background risks 0xdeadfa11 (IOAccelerator). Guard all ra_gl teardown / state-reset
+// entry points so mpv_render_context_free() can run pure-CPU libmpv VO cleanup safely in .background.
+#define MM_DEFINE_GUARDED_GL_VOID(fn, params, args) \
+    static void mm_guarded_##fn params { \
+        if (__builtin_expect(g_mmSuppressGLCallsOnCurrentThread, 0)) { return; } \
+        fn args; \
+    }
+
+static GLenum mm_guarded_glGetError(void) {
+    if (__builtin_expect(g_mmSuppressGLCallsOnCurrentThread, 0)) { return GL_NO_ERROR; }
+    return glGetError();
+}
+static GLboolean mm_guarded_glUnmapBuffer(GLenum target) {
+    if (__builtin_expect(g_mmSuppressGLCallsOnCurrentThread, 0)) { return GL_TRUE; }
+    return glUnmapBuffer(target);
+}
+static GLenum mm_guarded_clientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+    if (__builtin_expect(g_mmSuppressGLCallsOnCurrentThread, 0)) { return GL_ALREADY_SIGNALED; }
+    using Fn = GLenum (*)(GLsync, GLbitfield, GLuint64);
+    static Fn realFn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "glClientWaitSync"));
+    return realFn ? realFn(sync, flags, timeout) : GL_ALREADY_SIGNALED;
+}
+
+MM_DEFINE_GUARDED_GL_VOID(glFlush, (void), ())
+MM_DEFINE_GUARDED_GL_VOID(glFinish, (void), ())
+MM_DEFINE_GUARDED_GL_VOID(glDeleteTextures, (GLsizei n, const GLuint *textures), (n, textures))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteBuffers, (GLsizei n, const GLuint *buffers), (n, buffers))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteFramebuffers, (GLsizei n, const GLuint *framebuffers), (n, framebuffers))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteRenderbuffers, (GLsizei n, const GLuint *renderbuffers), (n, renderbuffers))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteProgram, (GLuint program), (program))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteShader, (GLuint shader), (shader))
+MM_DEFINE_GUARDED_GL_VOID(glDetachShader, (GLuint program, GLuint shader), (program, shader))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteVertexArrays, (GLsizei n, const GLuint *arrays), (n, arrays))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteQueries, (GLsizei n, const GLuint *ids), (n, ids))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteSamplers, (GLsizei count, const GLuint *samplers), (count, samplers))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteTransformFeedbacks, (GLsizei n, const GLuint *ids), (n, ids))
+MM_DEFINE_GUARDED_GL_VOID(glDeleteSync, (GLsync sync), (sync))
+MM_DEFINE_GUARDED_GL_VOID(glWaitSync, (GLsync sync, GLbitfield flags, GLuint64 timeout), (sync, flags, timeout))
+MM_DEFINE_GUARDED_GL_VOID(glBindTexture, (GLenum target, GLuint texture), (target, texture))
+MM_DEFINE_GUARDED_GL_VOID(glBindSampler, (GLuint unit, GLuint sampler), (unit, sampler))
+MM_DEFINE_GUARDED_GL_VOID(glBindBuffer, (GLenum target, GLuint buffer), (target, buffer))
+MM_DEFINE_GUARDED_GL_VOID(glBindBufferBase, (GLenum target, GLuint index, GLuint buffer), (target, index, buffer))
+MM_DEFINE_GUARDED_GL_VOID(glBindBufferRange, (GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size), (target, index, buffer, offset, size))
+MM_DEFINE_GUARDED_GL_VOID(glBindFramebuffer, (GLenum target, GLuint framebuffer), (target, framebuffer))
+MM_DEFINE_GUARDED_GL_VOID(glBindRenderbuffer, (GLenum target, GLuint renderbuffer), (target, renderbuffer))
+MM_DEFINE_GUARDED_GL_VOID(glBindVertexArray, (GLenum array), (array))
+MM_DEFINE_GUARDED_GL_VOID(glUseProgram, (GLuint program), (program))
+MM_DEFINE_GUARDED_GL_VOID(glActiveTexture, (GLenum texture), (texture))
+MM_DEFINE_GUARDED_GL_VOID(glDisable, (GLenum cap), (cap))
+MM_DEFINE_GUARDED_GL_VOID(glEnable, (GLenum cap), (cap))
+MM_DEFINE_GUARDED_GL_VOID(glDisableVertexAttribArray, (GLuint index), (index))
+MM_DEFINE_GUARDED_GL_VOID(glPixelStorei, (GLenum pname, GLint param), (pname, param))
+MM_DEFINE_GUARDED_GL_VOID(glEndQuery, (GLenum target), (target))
+
+#undef MM_DEFINE_GUARDED_GL_VOID
 
 static void *MMMpvGetGLProcAddress(void *ctx, const char *name) {
     (void)ctx;
     if (!name || name[0] == '\0') {
         return NULL;
     }
+    // OpenGL ES 3.0 forbids glBlitFramebuffer across mismatched internal formats (e.g. mpv's
+    // GL_RGB10_A2 / GL_RGBA16F output_tex -> IOSurface FBO). libmpv uses ra->fns->blit strictly
+    // on paused frame->still redraws; returning NULL clears RA_CAP_BLIT so paused frames render
+    // cleanly via pass_draw_to_screen fragment shader without TBDR tile corruption.
+    if (std::strcmp(name, "glBlitFramebuffer") == 0
+        || std::strcmp(name, "glBlitFramebufferEXT") == 0
+        || std::strcmp(name, "glBlitFramebufferNV") == 0
+        || std::strcmp(name, "glBlitFramebufferANGLE") == 0)
+    {
+        return NULL;
+    }
+
+    struct MMGuardedGLSymbol {
+        const char *symbolName;
+        void *fnPtr;
+    };
+    static const MMGuardedGLSymbol kGuardedSymbols[] = {
+        { "glGetError", (void *)&mm_guarded_glGetError },
+        { "glFlush", (void *)&mm_guarded_glFlush },
+        { "glFinish", (void *)&mm_guarded_glFinish },
+        { "glUnmapBuffer", (void *)&mm_guarded_glUnmapBuffer },
+        { "glUnmapBufferOES", (void *)&mm_guarded_glUnmapBuffer },
+        { "glClientWaitSync", (void *)&mm_guarded_clientWaitSync },
+        { "glClientWaitSyncAPPLE", (void *)&mm_guarded_clientWaitSync },
+        { "glWaitSync", (void *)&mm_guarded_glWaitSync },
+        { "glWaitSyncAPPLE", (void *)&mm_guarded_glWaitSync },
+        { "glDeleteSync", (void *)&mm_guarded_glDeleteSync },
+        { "glDeleteSyncAPPLE", (void *)&mm_guarded_glDeleteSync },
+        { "glDeleteTextures", (void *)&mm_guarded_glDeleteTextures },
+        { "glDeleteBuffers", (void *)&mm_guarded_glDeleteBuffers },
+        { "glDeleteFramebuffers", (void *)&mm_guarded_glDeleteFramebuffers },
+        { "glDeleteRenderbuffers", (void *)&mm_guarded_glDeleteRenderbuffers },
+        { "glDeleteProgram", (void *)&mm_guarded_glDeleteProgram },
+        { "glDeleteShader", (void *)&mm_guarded_glDeleteShader },
+        { "glDetachShader", (void *)&mm_guarded_glDetachShader },
+        { "glDeleteVertexArrays", (void *)&mm_guarded_glDeleteVertexArrays },
+        { "glDeleteVertexArraysOES", (void *)&mm_guarded_glDeleteVertexArrays },
+        { "glDeleteQueries", (void *)&mm_guarded_glDeleteQueries },
+        { "glDeleteQueriesEXT", (void *)&mm_guarded_glDeleteQueries },
+        { "glDeleteSamplers", (void *)&mm_guarded_glDeleteSamplers },
+        { "glDeleteTransformFeedbacks", (void *)&mm_guarded_glDeleteTransformFeedbacks },
+        { "glBindTexture", (void *)&mm_guarded_glBindTexture },
+        { "glBindSampler", (void *)&mm_guarded_glBindSampler },
+        { "glBindBuffer", (void *)&mm_guarded_glBindBuffer },
+        { "glBindBufferBase", (void *)&mm_guarded_glBindBufferBase },
+        { "glBindBufferRange", (void *)&mm_guarded_glBindBufferRange },
+        { "glBindFramebuffer", (void *)&mm_guarded_glBindFramebuffer },
+        { "glBindRenderbuffer", (void *)&mm_guarded_glBindRenderbuffer },
+        { "glBindVertexArray", (void *)&mm_guarded_glBindVertexArray },
+        { "glBindVertexArrayOES", (void *)&mm_guarded_glBindVertexArray },
+        { "glUseProgram", (void *)&mm_guarded_glUseProgram },
+        { "glActiveTexture", (void *)&mm_guarded_glActiveTexture },
+        { "glDisable", (void *)&mm_guarded_glDisable },
+        { "glEnable", (void *)&mm_guarded_glEnable },
+        { "glDisableVertexAttribArray", (void *)&mm_guarded_glDisableVertexAttribArray },
+        { "glPixelStorei", (void *)&mm_guarded_glPixelStorei },
+        { "glEndQuery", (void *)&mm_guarded_glEndQuery },
+        { "glEndQueryEXT", (void *)&mm_guarded_glEndQuery },
+    };
+    for (size_t i = 0; i < sizeof(kGuardedSymbols) / sizeof(kGuardedSymbols[0]); ++i) {
+        if (std::strcmp(name, kGuardedSymbols[i].symbolName) == 0) {
+            return kGuardedSymbols[i].fnPtr;
+        }
+    }
+
     void *sym = dlsym(RTLD_DEFAULT, name);
     if (sym) {
         return sym;
@@ -238,10 +375,16 @@ static MMDrawableSize MMComputeSoftwarePiPSize(int videoW, int videoH) {
     int _swDesiredWidth;
     int _swDesiredHeight;
     BOOL _swPrefersBgraFormat;
+    NSString *_savedPrePiPVid;
     NSString *_savedPrePiPHwdec;
     NSString *_savedPrePiPToneMapping;
     NSString *_savedPrePiPTargetTrc;
     NSString *_savedPrePiPTargetPrim;
+    NSString *_savedPrePiPGamutMapping;
+    NSString *_savedPrePiPHdrComputePeak;
+    NSString *_savedPrePiPTargetColorspaceHint;
+    BOOL _renderContextHasPresentedFrame;
+    BOOL _needsDeferredEaglContextReset;
     double _lastRenderedMediaTime;
     int64_t _nextAllowedTargetTimeUs;
     int64_t _lastSeenTargetTimeUs;
@@ -828,6 +971,20 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
         return;
     }
 
+    if (!_renderContextHasPresentedFrame) {
+        mpv_render_frame_info frameInfo = { 0, 0 };
+        mpv_render_param infoParam = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &frameInfo };
+        if (mpv_render_context_get_info(_renderContext, infoParam) >= 0
+            && (frameInfo.flags & MPV_RENDER_FRAME_INFO_PRESENT) != 0)
+        {
+            _renderContextHasPresentedFrame = YES;
+        } else {
+            // Skip vo_libmpv dummy mp_image_clear render while videotoolbox-copy decodes its first
+            // frame after render-context recreation so PiP keeps the last real video frame.
+            return;
+        }
+    }
+
     const double nowSec = CACurrentMediaTime();
     // Pace background PiP frames to ~30fps max so 60fps sources use half the swscale CPU in background.
     if (!force && _lastRenderedMediaTime > 0.0 && (nowSec - _lastRenderedMediaTime) < 0.029 && _consecutiveSkippedFrames < 3) {
@@ -853,9 +1010,6 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                 slot = cand;
                 break;
             }
-        }
-        if (slot < 0 && force) {
-            slot = _swBufferIndex % kMpvSwPiPSlots;
         }
         if (slot >= 0 && _swPixelBuffers[slot]) {
             targetPb = CVPixelBufferRetain(_swPixelBuffers[slot]);
@@ -909,16 +1063,35 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
     CVPixelBufferRelease(targetPb);
 }
 
+namespace {
+struct MMEaglContextScope {
+    ~MMEaglContextScope() {
+        [EAGLContext setCurrentContext:nil];
+    }
+};
+} // namespace
+
 - (void)renderOnRenderQueueForce:(BOOL)force {
     if (_destroyed.load() || _renderingPaused.load(std::memory_order_acquire) || !_renderContext) {
         return;
     }
 
-    // NOTE: mpv_render_context_update() in vo_libmpv.c is destructive/consuming (clears
-    // MPV_RENDER_UPDATE_FRAME) and touches zero OpenGL state. Call it strictly once here before
-    // dispatching either to the pure-CPU background PiP renderer or the foreground OpenGL renderer.
+    // NOTE: mpv_render_context_update() processes ctx->dispatch and touches zero OpenGL state.
+    // Call it strictly once here before dispatching either to SW PiP or foreground OpenGL.
     uint64_t updateFlags = mpv_render_context_update(_renderContext);
-    if (!force && (updateFlags & MPV_RENDER_UPDATE_FRAME) == 0) {
+    const bool hasQueuedFrame = (updateFlags & MPV_RENDER_UPDATE_FRAME) != 0;
+    if (!_renderContextHasPresentedFrame && (hasQueuedFrame || force)) {
+        mpv_render_frame_info probeInfo = { 0, 0 };
+        mpv_render_param probeParam = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &probeInfo };
+        if (mpv_render_context_get_info(_renderContext, probeParam) >= 0) {
+            if ((probeInfo.flags & MPV_RENDER_FRAME_INFO_PRESENT) != 0) {
+                _renderContextHasPresentedFrame = YES;
+            }
+        } else if (hasQueuedFrame) {
+            _renderContextHasPresentedFrame = YES;
+        }
+    }
+    if (!_renderContextHasPresentedFrame || (!hasQueuedFrame && !force)) {
         return;
     }
 
@@ -932,6 +1105,7 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
     {
         return;
     }
+    MMEaglContextScope eaglScope;
 
     BOOL hasValidPtsDecision = NO;
     MMTargetPtsPacingDecision ptsDecision = { false, _nextAllowedTargetTimeUs, _lastSeenTargetTimeUs };
@@ -1020,13 +1194,6 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                 slot = candidate;
                 targetPb = CVPixelBufferRetain(_pixelBuffers[candidate]);
                 break;
-            }
-        }
-        if (slot < 0 && force) {
-            int fallback = _bufferIndex % kMpvRingSlots;
-            if (_fbos[fallback] != 0 && _pixelBuffers[fallback] != NULL) {
-                slot = fallback;
-                targetPb = CVPixelBufferRetain(_pixelBuffers[fallback]);
             }
         }
     }
@@ -1476,6 +1643,7 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
             return;
         }
         if ([EAGLContext setCurrentContext:strongSelf->_eaglContext]) {
+            MMEaglContextScope eaglScope;
             if ([strongSelf rebuildFramebuffersOnRenderQueueWidth:target.width height:target.height]) {
                 [strongSelf renderOnRenderQueueForce:YES];
             }
@@ -1500,11 +1668,11 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                 return;
             }
             if ([EAGLContext setCurrentContext:self->_eaglContext]) {
+                MMEaglContextScope eaglScope;
                 glFinish();
                 if (self->_textureCache) {
                     CVOpenGLESTextureCacheFlush(self->_textureCache, 0);
                 }
-                [EAGLContext setCurrentContext:nil];
             }
         };
         if (dispatch_get_specific(&kMpvRenderQueueKey) == &kMpvRenderQueueKey) {
@@ -1533,6 +1701,7 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
         if (![EAGLContext setCurrentContext:strongSelf->_eaglContext]) {
             return;
         }
+        MMEaglContextScope eaglScope;
         if (strongSelf->_textureCache) {
             CVOpenGLESTextureCacheFlush(strongSelf->_textureCache, 0);
         }
@@ -1571,20 +1740,46 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
     }
 
     if (enabled) {
-        if (!allowGLContextAccess) {
-            // Already entered .background without switching during willResignActive: never touch EAGLContext
-            // (which would trigger 0xdeadfa11); freeze video rendering while audio continues safely.
-            _renderingPaused.store(true, std::memory_order_release);
-            return;
+        const BOOL canTouchGLNow = allowGLContextAccess
+            && _glContextAccessAllowed.load(std::memory_order_acquire);
+
+        NSString *activeTrackId = [[self getPropertyString:@"current-tracks/video/id"]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *rawVid = [[self getPropertyString:@"vid"]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *lowerRawVid = [rawVid lowercaseString];
+        BOOL vidDisabled = ([lowerRawVid isEqualToString:@"no"]
+            || [lowerRawVid isEqualToString:@"off"]
+            || [lowerRawVid isEqualToString:@"false"]);
+        NSString *prevVid = nil;
+        if (activeTrackId.length > 0) {
+            prevVid = activeTrackId;
+        } else if (!vidDisabled && rawVid.length > 0) {
+            prevVid = rawVid;
+        } else if (!vidDisabled) {
+            NSString *trackListJson = [self getPropertyString:@"track-list"];
+            if (trackListJson.length > 0 && [trackListJson containsString:@"\"type\":\"video\""]) {
+                prevVid = @"auto";
+            }
         }
 
         NSString *prevHwdec = [self getPropertyString:@"hwdec"] ?: @"videotoolbox";
         NSString *prevTone = [self getPropertyString:@"tone-mapping"] ?: @"bt.2390";
         NSString *prevTrc = [self getPropertyString:@"target-trc"] ?: @"srgb";
         NSString *prevPrim = [self getPropertyString:@"target-prim"] ?: @"auto";
+        NSString *prevGamut = [self getPropertyString:@"gamut-mapping-mode"] ?: @"perceptual";
+        NSString *prevHdrPeak = [self getPropertyString:@"hdr-compute-peak"] ?: @"no";
+        NSString *prevCsHint = [self getPropertyString:@"target-colorspace-hint"] ?: @"no";
         int64_t vw = [self getPropertyInt64:@"video-params/w" defaultValue:1280];
         int64_t vh = [self getPropertyInt64:@"video-params/h" defaultValue:720];
         MMDrawableSize pipSize = MMComputeSoftwarePiPSize((int)vw, (int)vh);
+
+        // Uninitialize vo_chain cleanly BEFORE mpv_render_context_free(): freeing an in-use
+        // vo_libmpv context triggers kill_video_async -> error_on_track -> mp_deselect_track,
+        // which permanently kills video (`vid=no`) while audio & subtitles continue.
+        if (prevVid.length > 0) {
+            [self setPropertyString:@"vid" value:@"no"];
+        }
 
         // Switch any non-software hwdec ("videotoolbox", "auto", "auto-safe") from opaque GL surfaces
         // to CPU-readable `videotoolbox-copy` so mediaserverd hardware decoding stays active in background
@@ -1600,18 +1795,26 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
         [self setPropertyString:@"tone-mapping" value:@"bt.2390"];
         [self setPropertyString:@"target-trc" value:@"srgb"];
         [self setPropertyString:@"target-prim" value:@"bt.709"];
+        [self setPropertyString:@"gamut-mapping-mode" value:@"clip"];
+        [self setPropertyString:@"hdr-compute-peak" value:@"no"];
+        [self setPropertyString:@"target-colorspace-hint" value:@"no"];
 
         __block BOOL switchedOk = NO;
         dispatch_block_t switchToSw = ^{
             if (self->_destroyed.load() || !self->_mpv) return;
+            self->_savedPrePiPVid = [prevVid copy];
             self->_savedPrePiPHwdec = [prevHwdec copy];
             self->_savedPrePiPToneMapping = [prevTone copy];
             self->_savedPrePiPTargetTrc = [prevTrc copy];
             self->_savedPrePiPTargetPrim = [prevPrim copy];
+            self->_savedPrePiPGamutMapping = [prevGamut copy];
+            self->_savedPrePiPHdrComputePeak = [prevHdrPeak copy];
+            self->_savedPrePiPTargetColorspaceHint = [prevCsHint copy];
             self->_swDesiredWidth = pipSize.width;
             self->_swDesiredHeight = pipSize.height;
 
-            if (self->_eaglContext && [EAGLContext setCurrentContext:self->_eaglContext]) {
+            if (canTouchGLNow && self->_eaglContext && [EAGLContext setCurrentContext:self->_eaglContext]) {
+                MMEaglContextScope eaglScope;
                 glFinish();
                 if (self->_renderContext) {
                     mpv_render_context_set_update_callback(self->_renderContext, NULL, NULL);
@@ -1624,12 +1827,44 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                 self->_width = 0;
                 self->_height = 0;
                 self->_halfFloatFboActive.store(false);
-                [EAGLContext setCurrentContext:nil];
-            } else if (self->_renderContext) {
-                mpv_render_context_set_update_callback(self->_renderContext, NULL, NULL);
-                mpv_render_context_free(self->_renderContext);
-                self->_renderContext = NULL;
+            } else {
+                // Background Auto-PiP path (allowGLContextAccess == NO): _renderQueue always leaves
+                // [EAGLContext currentContext] == nil via MMEaglContextScope. Suppress ra_gl teardown
+                // calls into libGLESv2.dylib so mpv_render_context_free() detaches vo_libmpv in pure C
+                // with zero EAGL TLS dereferences (zero EXC_BAD_ACCESS) and zero IOAccelerator calls (zero 0xdeadfa11).
+                if (self->_renderContext) {
+                    mpv_render_context_set_update_callback(self->_renderContext, NULL, NULL);
+                    {
+                        MMSuppressGLCallsScope suppressGL;
+                        mpv_render_context_free(self->_renderContext);
+                    }
+                    self->_renderContext = NULL;
+                }
+                CVPixelBufferRef toRelease[kMpvRingSlots] = { NULL };
+                {
+                    std::lock_guard<std::mutex> guard(self->_ringSlotMutex);
+                    for (int i = 0; i < kMpvRingSlots; i++) {
+                        toRelease[i] = self->_pixelBuffers[i];
+                        self->_pixelBuffers[i] = NULL;
+                        self->_slotInUse[i] = 0;
+                    }
+                }
+                for (int i = 0; i < kMpvRingSlots; i++) {
+                    self->_fbos[i] = 0;
+                    if (self->_cvTextures[i]) {
+                        CFRelease(self->_cvTextures[i]);
+                        self->_cvTextures[i] = NULL;
+                    }
+                    if (toRelease[i]) {
+                        CVPixelBufferRelease(toRelease[i]);
+                    }
+                }
+                self->_width = 0;
+                self->_height = 0;
+                self->_halfFloatFboActive.store(false);
+                self->_needsDeferredEaglContextReset = YES;
             }
+            self->_renderContextHasPresentedFrame = NO;
 
             mpv_render_param swInitParams[] = {
                 { MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_SW },
@@ -1652,8 +1887,9 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                 [self rebuildSoftwarePiPBuffersOnRenderQueueWidth:pipSize.width height:pipSize.height];
                 switchedOk = YES;
             } else {
-                // Fallback: restore GL context while still in .inactive if SW context creation ever failed.
-                if (self->_eaglContext && [EAGLContext setCurrentContext:self->_eaglContext]) {
+                // Fallback: restore GL context only when still in .inactive (canTouchGLNow).
+                if (canTouchGLNow && self->_eaglContext && [EAGLContext setCurrentContext:self->_eaglContext]) {
+                    MMEaglContextScope eaglScope;
                     mpv_opengl_init_params glInit = {
                         .get_proc_address = MMMpvGetGLProcAddress,
                         .get_proc_address_ctx = NULL,
@@ -1673,7 +1909,6 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
                     if (self->_desiredWidth >= 2 && self->_desiredHeight >= 2) {
                         [self rebuildFramebuffersOnRenderQueueWidth:self->_desiredWidth height:self->_desiredHeight];
                     }
-                    [EAGLContext setCurrentContext:nil];
                 }
                 self->_softwarePiPActive.store(false, std::memory_order_release);
                 self->_renderingPaused.store(true, std::memory_order_release);
@@ -1691,43 +1926,108 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
             [self setPropertyString:@"tone-mapping" value:prevTone];
             [self setPropertyString:@"target-trc" value:prevTrc];
             [self setPropertyString:@"target-prim" value:prevPrim];
+            [self setPropertyString:@"gamut-mapping-mode" value:prevGamut];
+            [self setPropertyString:@"hdr-compute-peak" value:prevHdrPeak];
+            [self setPropertyString:@"target-colorspace-hint" value:prevCsHint];
+            if (prevVid.length > 0) {
+                [self setPropertyString:@"vid" value:prevVid];
+            }
         } else {
-            [self renderIfNeeded];
+            if (prevVid.length > 0) {
+                [self setPropertyString:@"vid" value:prevVid];
+            }
+            if ([self getPropertyFlag:@"pause" defaultValue:NO]) {
+                [self command:@[@"seek", @"0", @"relative+exact"]];
+            }
         }
         return;
     }
 
-    // Returning from background software PiP -> foreground zero-copy OpenGL ES + Metal pipeline:
+    // Returning from software PiP -> foreground zero-copy OpenGL ES + Metal pipeline:
     if (!allowGLContextAccess) {
         return;
     }
     _glContextAccessAllowed.store(true, std::memory_order_release);
 
+    NSString *currentTrackId = [[self getPropertyString:@"current-tracks/video/id"]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *rawVidNow = [[self getPropertyString:@"vid"]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *lowerVidNow = [rawVidNow lowercaseString];
+    BOOL vidNowDisabled = ([lowerVidNow isEqualToString:@"no"]
+        || [lowerVidNow isEqualToString:@"off"]
+        || [lowerVidNow isEqualToString:@"false"]);
+    if (currentTrackId.length > 0 || !vidNowDisabled) {
+        [self setPropertyString:@"vid" value:@"no"];
+    }
+
+    __block NSString *restoreVid = nil;
     __block NSString *restoreHwdec = nil;
     __block NSString *restoreTone = nil;
     __block NSString *restoreTrc = nil;
     __block NSString *restorePrim = nil;
+    __block NSString *restoreGamut = nil;
+    __block NSString *restoreHdrPeak = nil;
+    __block NSString *restoreCsHint = nil;
 
     dispatch_block_t switchToGl = ^{
-        if (self->_destroyed.load() || !self->_mpv || !self->_eaglContext) return;
+        if (self->_destroyed.load() || !self->_mpv) return;
+        restoreVid = self->_savedPrePiPVid.length > 0 ? self->_savedPrePiPVid : currentTrackId;
+        if (restoreVid.length == 0 && !vidNowDisabled && rawVidNow.length > 0) {
+            restoreVid = rawVidNow;
+        }
         restoreHwdec = self->_savedPrePiPHwdec;
         restoreTone = self->_savedPrePiPToneMapping;
         restoreTrc = self->_savedPrePiPTargetTrc;
         restorePrim = self->_savedPrePiPTargetPrim;
+        restoreGamut = self->_savedPrePiPGamutMapping;
+        restoreHdrPeak = self->_savedPrePiPHdrComputePeak;
+        restoreCsHint = self->_savedPrePiPTargetColorspaceHint;
+        self->_savedPrePiPVid = nil;
         self->_savedPrePiPHwdec = nil;
         self->_savedPrePiPToneMapping = nil;
         self->_savedPrePiPTargetTrc = nil;
         self->_savedPrePiPTargetPrim = nil;
+        self->_savedPrePiPGamutMapping = nil;
+        self->_savedPrePiPHdrComputePeak = nil;
+        self->_savedPrePiPTargetColorspaceHint = nil;
 
         if (self->_renderContext) {
             mpv_render_context_set_update_callback(self->_renderContext, NULL, NULL);
             mpv_render_context_free(self->_renderContext);
             self->_renderContext = NULL;
         }
+        self->_renderContextHasPresentedFrame = NO;
         [self releaseSoftwarePiPBuffersOnRenderQueue];
         self->_softwarePiPActive.store(false, std::memory_order_release);
 
-        if ([EAGLContext setCurrentContext:self->_eaglContext]) {
+        if (self->_needsDeferredEaglContextReset || !self->_eaglContext) {
+            if (self->_textureCache) {
+                CFRelease(self->_textureCache);
+                self->_textureCache = NULL;
+            }
+            EAGLContext *freshCtx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
+            if (!freshCtx) {
+                freshCtx = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+            }
+            if (freshCtx) {
+                self->_eaglContext = freshCtx;
+                if ([EAGLContext setCurrentContext:freshCtx]) {
+                    CVOpenGLESTextureCacheCreate(
+                        kCFAllocatorDefault,
+                        NULL,
+                        freshCtx,
+                        NULL,
+                        &self->_textureCache
+                    );
+                    [EAGLContext setCurrentContext:nil];
+                }
+            }
+            self->_needsDeferredEaglContextReset = NO;
+        }
+
+        if (self->_eaglContext && [EAGLContext setCurrentContext:self->_eaglContext]) {
+            MMEaglContextScope eaglScope;
             mpv_opengl_init_params glInit = {
                 .get_proc_address = MMMpvGetGLProcAddress,
                 .get_proc_address_ctx = NULL,
@@ -1759,7 +2059,6 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
             self->_nextAllowedTargetTimeUs = 0;
             self->_lastSeenTargetTimeUs = 0;
             self->_consecutiveSkippedFrames = 0;
-            [EAGLContext setCurrentContext:nil];
         }
     };
 
@@ -1781,7 +2080,28 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
     if (restorePrim.length > 0) {
         [self setPropertyString:@"target-prim" value:restorePrim];
     }
+    if (restoreGamut.length > 0) {
+        [self setPropertyString:@"gamut-mapping-mode" value:restoreGamut];
+    }
+    if (restoreHdrPeak.length > 0) {
+        [self setPropertyString:@"hdr-compute-peak" value:restoreHdrPeak];
+    }
+    if (restoreCsHint.length > 0) {
+        [self setPropertyString:@"target-colorspace-hint" value:restoreCsHint];
+    }
     _renderingPaused.store(false, std::memory_order_release);
+    if (restoreVid.length == 0 && !vidNowDisabled) {
+        NSString *trackListJson = [self getPropertyString:@"track-list"];
+        if (trackListJson.length > 0 && [trackListJson containsString:@"\"type\":\"video\""]) {
+            restoreVid = @"auto";
+        }
+    }
+    if (restoreVid.length > 0) {
+        [self setPropertyString:@"vid" value:restoreVid];
+    }
+    if ([self getPropertyFlag:@"pause" defaultValue:NO]) {
+        [self command:@[@"seek", @"0", @"relative+exact"]];
+    }
     [self renderIfNeeded];
 }
 
@@ -1887,6 +2207,9 @@ static void MMMpvRenderUpdateCallback(void *cbCtx) {
             if (self->_renderContext) {
                 mpv_render_context_set_update_callback(self->_renderContext, NULL, NULL);
                 if (isSwMode || boundGL) {
+                    mpv_render_context_free(self->_renderContext);
+                } else {
+                    MMSuppressGLCallsScope suppressGL;
                     mpv_render_context_free(self->_renderContext);
                 }
                 self->_renderContext = NULL;

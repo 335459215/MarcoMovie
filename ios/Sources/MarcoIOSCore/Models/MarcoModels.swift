@@ -5036,6 +5036,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var subtitleFontSize: Double
     public var subtitleBottomOffsetPt: Double
     public var iosBottomDockStyle: IosBottomDockStyle
+    public var libraryCollectionLayoutMode: Int
+    public var favoritesStackSpreadPermille: Int
 
     public static let supportedRatingApiRoutePriorities: [String] = [
         "auto",
@@ -5150,6 +5152,15 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         case playerClearLogoPosition, playerClearLogoVisibilityMode
         case playerClearLogoScale, playerClearLogoOffsetX, playerClearLogoOffsetY
         case subtitleFontSize, subtitleBottomOffsetPt, iosBottomDockStyle
+        case libraryCollectionLayoutMode, favoritesStackSpreadPermille
+    }
+
+    public static func clampLibraryCollectionLayoutMode(_ raw: Int) -> Int {
+        (0...3).contains(raw) ? raw : 0
+    }
+
+    public static func clampFavoritesStackSpreadPermille(_ raw: Int) -> Int {
+        min(max(raw, 0), 1000)
     }
 
     public static func normalizeNetdiskQuality(_ raw: String) -> String {
@@ -5320,7 +5331,9 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         ratingApiRoutePriority: String = "auto",
         mdblistApiMirror: String = "",
         omdbApiMirror: String = "",
-        traktApiMirror: String = ""
+        traktApiMirror: String = "",
+        libraryCollectionLayoutMode: Int = 0,
+        favoritesStackSpreadPermille: Int = 460
     ) {
         self.skipIntroSec = min(max(skipIntroSec, 0), 600)
         self.skipOutroSec = min(max(skipOutroSec, 0), 600)
@@ -5406,6 +5419,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.subtitleFontSize = Self.clampSubtitleFontSize(subtitleFontSize)
         self.subtitleBottomOffsetPt = Self.clampSubtitleBottomOffset(subtitleBottomOffsetPt)
         self.iosBottomDockStyle = iosBottomDockStyle
+        self.libraryCollectionLayoutMode = Self.clampLibraryCollectionLayoutMode(libraryCollectionLayoutMode)
+        self.favoritesStackSpreadPermille = Self.clampFavoritesStackSpreadPermille(favoritesStackSpreadPermille)
     }
 
     public init(from decoder: Decoder) throws {
@@ -5435,6 +5450,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         let decodedSubtitleBottomOffset = (try? c.decodeIfPresent(Double.self, forKey: .subtitleBottomOffsetPt)) ?? 0.0
         let decodedDockStyleRaw = try? c.decodeIfPresent(String.self, forKey: .iosBottomDockStyle)
         let decodedDockStyle = IosBottomDockStyle.fromId(decodedDockStyleRaw)
+        let decodedLayoutMode = (try? c.decodeIfPresent(Int.self, forKey: .libraryCollectionLayoutMode)) ?? 0
+        let decodedStackSpread = (try? c.decodeIfPresent(Int.self, forKey: .favoritesStackSpreadPermille)) ?? 460
         self.init(
             skipIntroSec: try c.decodeIfPresent(Int.self, forKey: .skipIntroSec) ?? 0,
             skipOutroSec: try c.decodeIfPresent(Int.self, forKey: .skipOutroSec) ?? 0,
@@ -5506,7 +5523,9 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             ratingApiRoutePriority: decodedRatingRoutePriority,
             mdblistApiMirror: decodedMdblistMirror,
             omdbApiMirror: decodedOmdbMirror,
-            traktApiMirror: decodedTraktMirror
+            traktApiMirror: decodedTraktMirror,
+            libraryCollectionLayoutMode: decodedLayoutMode,
+            favoritesStackSpreadPermille: decodedStackSpread
         )
     }
 }

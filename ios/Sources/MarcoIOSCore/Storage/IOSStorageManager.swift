@@ -4998,6 +4998,28 @@ public final class IOSStorageManager: @unchecked Sendable {
         }
     }
 
+    public func libraryCollectionLayoutMode() -> Int {
+        PlaybackPreferences.clampLibraryCollectionLayoutMode(preferences().libraryCollectionLayoutMode)
+    }
+
+    public func setLibraryCollectionLayoutMode(_ mode: Int) {
+        let clamped = PlaybackPreferences.clampLibraryCollectionLayoutMode(mode)
+        updatePreferences { prefs in
+            prefs.libraryCollectionLayoutMode = clamped
+        }
+    }
+
+    public func favoritesStackSpreadPermille() -> Int {
+        PlaybackPreferences.clampFavoritesStackSpreadPermille(preferences().favoritesStackSpreadPermille)
+    }
+
+    public func setFavoritesStackSpreadPermille(_ permille: Int) {
+        let clamped = PlaybackPreferences.clampFavoritesStackSpreadPermille(permille)
+        updatePreferences { prefs in
+            prefs.favoritesStackSpreadPermille = clamped
+        }
+    }
+
     public func mdblistApiMirror() -> String {
         preferences().mdblistApiMirror.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -6205,6 +6227,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         mergedPrefs.mdblistApiMirror = preferencesCache.mdblistApiMirror
         mergedPrefs.omdbApiMirror = preferencesCache.omdbApiMirror
         mergedPrefs.traktApiMirror = preferencesCache.traktApiMirror
+        mergedPrefs.libraryCollectionLayoutMode = preferencesCache.libraryCollectionLayoutMode
+        mergedPrefs.favoritesStackSpreadPermille = preferencesCache.favoritesStackSpreadPermille
         preferencesCache = mergedPrefs
         bumpConfigVersionLocked()
         persistAllFilesLocked()

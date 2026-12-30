@@ -11019,7 +11019,7 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
         await settle(seconds: 0.15)
         window.layoutIfNeeded()
-        XCTAssertGreaterThanOrEqual(mineVC.tableViewForTesting.numberOfRows(inSection: 2), max(initialRows, 3))
+        XCTAssertGreaterThanOrEqual(mineVC.tableViewForTesting.numberOfRows(inSection: 2), max(initialRows, 2))
 
         // 4. ViewingYearViewController real non-zero journal renders CTFont CATextLayer bar chart & 38pt period bar
         store.storage.recordViewing(
@@ -11049,6 +11049,174 @@ final class IOSSimulatorVerificationTests: XCTestCase {
                 XCTAssertEqual(periodSeg.bounds.height, 38.0, accuracy: 1.5)
             }
         }
+    }
+
+    @MainActor
+    func testSim36_SingleReportEntryCoverFlowFourLayoutsGpuDanmakuAndTmdbProxySettings() async throws {
+        let (_, isPad, wantLandscape) = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let store = AppStateStore.shared
+        let origDemo = store.isSimulatorDemoMode
+        let origLayoutMode = store.storage.libraryCollectionLayoutMode()
+        let origApiMirror = store.storage.tmdbApiMirror()
+        let origImgMirror = store.storage.tmdbImageMirror()
+        let tempSubId = "sim36_temp_pub_sub"
+        let scopedSiteKey = CmsSite.canonicalScopedKey(rawKey: "sim36_vod", subscriptionId: tempSubId)
+
+        store.isSimulatorDemoMode = false
+        if store.isPrivacySpaceUnlocked {
+            store.lockPrivacySpace()
+        }
+        let rawSubJson = """
+        {"sites":[{"key":"sim36_vod","name":"Sim36测试源","type":1,"api":"https://sim36.invalid/api.php/provide/vod/"}]}
+        """
+        _ = try store.storage.upsertSubscription(
+            id: tempSubId,
+            name: "Sim36公开源",
+            url: "https://sim36.invalid/sub.json",
+            rawContent: rawSubJson,
+            isPrivate: false,
+            enabled: true
+        )
+        store.reloadConfig(postNotification: false)
+
+        store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_1")
+        store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_2")
+        _ = store.storage.toggleFavorite(
+            site: scopedSiteKey,
+            video: CmsVideo(id: "sim36_fav_1", title: "星际穿越收藏1", poster: "", remarks: "4K"),
+            isPrivateSpace: false,
+            nowMs: 1_760_000_001_000
+        )
+        _ = store.storage.toggleFavorite(
+            site: scopedSiteKey,
+            video: CmsVideo(id: "sim36_fav_2", title: "盗梦空间收藏2", poster: "", remarks: "IMAX"),
+            isPrivateSpace: false,
+            nowMs: 1_760_000_002_000
+        )
+        let hist1 = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim36_hist_1",
+            title: "庆余年历史1",
+            line: "蓝光",
+            episode: "第01集",
+            subscriptionId: tempSubId,
+            sourceKey: "sim36_vod",
+            sourceApi: "https://sim36.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 120_000,
+            duration: 2_700_000,
+            updated: 1_760_000_003_000
+        )
+        let hist2 = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim36_hist_2",
+            title: "沙丘2历史2",
+            line: "杜比",
+            episode: "正片",
+            subscriptionId: tempSubId,
+            sourceKey: "sim36_vod",
+            sourceApi: "https://sim36.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 600_000,
+            duration: 9_600_000,
+            updated: 1_760_000_004_000
+        )
+        store.storage.upsertWatchHistory(hist1)
+        store.storage.upsertWatchHistory(hist2)
+
+        defer {
+            store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_1")
+            store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_2")
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim36_hist_1", pruneViewingJournal: true)
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim36_hist_2", pruneViewingJournal: true)
+            store.storage.removeSubscription(id: tempSubId)
+            store.storage.setLibraryCollectionLayoutMode(origLayoutMode)
+            store.storage.setTmdbMirrors(apiMirror: origApiMirror, imageMirror: origImgMirror)
+            store.reloadConfig(postNotification: false)
+            store.isSimulatorDemoMode = origDemo
+            if let originalRoot = originalRoot {
+                window.rootViewController = originalRoot
+                window.makeKeyAndVisible()
+            }
+        }
+
+        // 1. Mine page must expose ONLY ONE viewing report entry (no duplicate AI curator bento card)
+        let mineVC = LibraryViewController(store: store)
+        let mineNav = UINavigationController(rootViewController: mineVC)
+        _ = await mountInWindow(mineNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        XCTAssertNotNil(findView(accessibilityIdentifier: "marco.mine.row.viewingYear", in: mineVC.view))
+        XCTAssertNil(findView(accessibilityIdentifier: "marco.mine.bento.ai_curator", in: mineVC.view))
+
+        // 2. Favorites & History Hub: zero AI report button + Section 0 3D CoverFlow gallery + 4-mode switchable Section 1
+        let hubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .favorites)
+        let hubNav = UINavigationController(rootViewController: hubVC)
+        _ = await mountInWindow(hubNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.20)
+        window.layoutIfNeeded()
+
+        let rightItemIds = (hubVC.navigationItem.rightBarButtonItems ?? []).compactMap(\.accessibilityIdentifier)
+        XCTAssertFalse(rightItemIds.contains("marco.library.hub_ai_curate"), "Hub right bar items must not duplicate Viewing Report AI entry")
+
+        hubVC.setGalleryFocusedIndexForTesting(1)
+        await settle(seconds: 0.08)
+        XCTAssertEqual(hubVC.galleryFocusedIndexForTesting, 1)
+
+        for mode in LibraryCollectionLayoutMode.switcherOrder {
+            hubVC.setLayoutModeForTesting(mode)
+            await settle(seconds: 0.08)
+            window.layoutIfNeeded()
+            XCTAssertEqual(hubVC.currentLayoutModeForTesting, mode)
+            XCTAssertEqual(store.storage.libraryCollectionLayoutMode(), mode.rawValue)
+        }
+
+        let histHubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .history)
+        let histNav = UINavigationController(rootViewController: histHubVC)
+        _ = await mountInWindow(histNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        for mode in LibraryCollectionLayoutMode.switcherOrder {
+            histHubVC.setLayoutModeForTesting(mode)
+            await settle(seconds: 0.08)
+            window.layoutIfNeeded()
+            XCTAssertEqual(histHubVC.currentLayoutModeForTesting, mode)
+        }
+
+        // 3. RenderServer GPU DanmakuMetalLayerView (`CABasicAnimation` + pause/resume + soft `topHudOcclusionInset`)
+        let hostVC = UIViewController()
+        _ = await mountInWindow(hostVC, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        let danmuView = DanmakuMetalLayerView(frame: CGRect(x: 0, y: 0, width: 800, height: 360))
+        danmuView.topHudOcclusionInset = 72
+        hostVC.view.addSubview(danmuView)
+        window.layoutIfNeeded()
+
+        let sampleComments = [
+            DanmuComment(timeMs: 1_000, mode: .scroll, colorRgb: 0xFFFFFF, text: "GPU离屏弹幕零掉帧验证A"),
+            DanmuComment(timeMs: 1_050, mode: .scroll, colorRgb: 0x00E5FF, text: "GPU离屏弹幕零掉帧验证B"),
+        ]
+        danmuView.updatePlaybackTime(ms: 900, isPlaying: true)
+        danmuView.load(comments: sampleComments)
+        await settle(seconds: 0.25) // Allow background lookahead pre-rasterizer to populate bitmap cache
+        danmuView.updatePlaybackTime(ms: 1_100, isPlaying: true)
+        danmuView.stepSchedulerForTesting()
+        XCTAssertGreaterThan(danmuView.activeBulletCountForTesting, 0)
+        XCTAssertTrue(danmuView.hasGpuScrollAnimationsForTesting, "Scroll danmaku must attach RenderServer CABasicAnimation")
+        danmuView.setPaused(true)
+        XCTAssertGreaterThan(danmuView.activeBulletCountForTesting, 0)
+        danmuView.setPaused(false)
+        danmuView.clear()
+
+        // 4. Built-in TMDB dual-stack reverse proxy labels in Settings out-of-the-box
+        store.storage.setTmdbMirrors(apiMirror: "", imageMirror: "")
+        let appearanceVC = AppearanceSettingsViewController(store: store)
+        appearanceVC.loadViewIfNeeded()
+        let apiMirrorCell = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 1, section: 2))
+        let imgMirrorCell = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 2, section: 2))
+        XCTAssertTrue(apiMirrorCell.detailTextLabel?.text?.contains("内置双栈反代已启用") == true)
+        XCTAssertTrue(imgMirrorCell.detailTextLabel?.text?.contains("内置双栈图床反代已启用") == true)
     }
 }
 #endif

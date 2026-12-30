@@ -8334,26 +8334,26 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
                 let apiMirror = store.storage.tmdbApiMirror()
                 let cell = makeIconValueCell(
                     title: "TMDB API 镜像（可选）",
-                    detail: apiMirror.isEmpty ? "官方直连（3.2s / 连续 3 次失败熔断）" : apiMirror,
+                    detail: TmdbNetworkCoordinator.builtInApiMirrorDisplayLabel(for: apiMirror),
                     symbol: "network",
                     tint: UIColor(red: 0.14, green: 0.52, blue: 0.88, alpha: 1.0),
                     accessory: .disclosureIndicator
                 )
                 cell.detailTextLabel?.lineBreakMode = .byTruncatingMiddle
-                cell.detailTextLabel?.textColor = apiMirror.isEmpty ? MarcoColors.secondaryText : MarcoColors.success
+                cell.detailTextLabel?.textColor = MarcoColors.success
                 return cell
 
             case 2:
                 let imageMirror = store.storage.tmdbImageMirror()
                 let cell = makeIconValueCell(
                     title: "TMDB 图片镜像（可选）",
-                    detail: imageMirror.isEmpty ? "官方直连（w1280/w500）" : imageMirror,
+                    detail: TmdbNetworkCoordinator.builtInImageMirrorDisplayLabel(for: imageMirror),
                     symbol: "photo.on.rectangle.angled",
                     tint: UIColor(red: 0.44, green: 0.36, blue: 0.86, alpha: 1.0),
                     accessory: .disclosureIndicator
                 )
                 cell.detailTextLabel?.lineBreakMode = .byTruncatingMiddle
-                cell.detailTextLabel?.textColor = imageMirror.isEmpty ? MarcoColors.secondaryText : MarcoColors.success
+                cell.detailTextLabel?.textColor = MarcoColors.success
                 return cell
 
             default:
@@ -8458,10 +8458,10 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
             promptTmdbApiKey()
 
         case (2, 1):
-            promptTmdbApiMirror()
+            presentTmdbMirrorPresetSheet(kind: .api, sourceView: tappedCell)
 
         case (2, 2):
-            promptTmdbImageMirror()
+            presentTmdbMirrorPresetSheet(kind: .image, sourceView: tappedCell)
 
         case (2, 3):
             runTmdbConnectivityTest()
@@ -8548,11 +8548,80 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
         }
     }
 
+    private func applyTmdbMirrorSelection(apiMirror: String, imageMirror: String, clearPosterCache: Bool = false) {
+        store.storage.setTmdbMirrors(apiMirror: apiMirror, imageMirror: imageMirror)
+        tmdbConnectivitySummary = "点击检测"
+        DohResolver.shared.clearCache()
+        TmdbNetworkCoordinator.shared.resetCircuitBreakers()
+        StylizedTitleLogoService.shared.clearAllCaches()
+        CinemaDepthTitleView.clearAllDecodedLogoCaches()
+        PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
+        if clearPosterCache {
+            PosterImageLoader.shared.clearAllCaches { [weak self] in
+                self?.refreshCacheSize()
+            }
+        }
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
+        tableView.reloadSections(IndexSet(integer: 2), with: .none)
+    }
+
+    private func presentTmdbMirrorPresetSheet(kind: TmdbHostKind, sourceView: UIView?) {
+        let currentApi = store.storage.tmdbApiMirror()
+        let currentImg = store.storage.tmdbImageMirror()
+        let sheetTitle = (kind == .api) ? "TMDB API 反代线路" : "TMDB 图床反代线路"
+        let sheet = UIAlertController(
+            title: sheetTitle,
+            message: "已内置双栈 DoH 反代穿透与官方加速边缘镜像，开箱即用；也可填入自建反代或一键复制 Cloudflare Worker 脚本。",
+            preferredStyle: .actionSheet
+        )
+        anchorActionSheet(sheet, to: sourceView)
+
+        for preset in TmdbNetworkCoordinator.builtInReverseProxyPresets {
+            let isSelected: Bool
+            switch kind {
+            case .api:
+                isSelected = currentApi.lowercased() == preset.apiMirror.lowercased()
+            case .image:
+                isSelected = currentImg.lowercased() == preset.imageMirror.lowercased()
+            }
+            let prefix = isSelected ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: "\(prefix)\(preset.title)", style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                self.applyTmdbMirrorSelection(
+                    apiMirror: preset.apiMirror,
+                    imageMirror: preset.imageMirror,
+                    clearPosterCache: kind == .image
+                )
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "自定义反代镜像域名…", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            switch kind {
+            case .api:
+                self.promptTmdbApiMirror()
+            case .image:
+                self.promptTmdbImageMirror()
+            }
+        })
+
+        sheet.addAction(UIAlertAction(title: "一键复制 Cloudflare Worker 自建反代脚本", style: .default) { [weak self] _ in
+            UIPasteboard.general.string = TmdbNetworkCoordinator.cloudflareWorkerReverseProxyScript
+            self?.showMessage(
+                title: "已复制 Worker 反代脚本",
+                message: "脚本同时支持 /3/*（可选在环境变量配置 TMDB_API_KEY 实现服务端免 Key 注入）与 /t/p/* 图床边缘缓存，粘贴至 Cloudflare Workers 部署后将域名填入即可。"
+            )
+        })
+
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(sheet, animated: true)
+    }
+
     private func promptTmdbApiKey() {
         let hasKey = store.storage.hasTmdbApiKey
         let alert = UIAlertController(
             title: "个人 TMDB API Key（可选）",
-            message: "可选填写个人 TMDB v3 API Key 以优先拉取高清官方 clearlogo 透明片名与分集剧照；密钥仅加密存储于系统 Keychain，留空也可免 Key 自动匹配。",
+            message: "可选填写个人 TMDB v3 API Key 以优先拉取高清官方 clearlogo 透明片名与分集剧照；密钥仅加密存储于系统 Keychain，留空也可通过内置双栈反代与免 Key 图库自动匹配。",
             preferredStyle: .alert
         )
         alert.addTextField { field in
@@ -8597,7 +8666,7 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
         let current = store.storage.tmdbApiMirror()
         let alert = UIAlertController(
             title: "TMDB API 镜像（可选）",
-            message: "填写您自建的 TMDB API 反向代理域名或根地址（自动补全 https:// 并剔除多余 /3 后缀；留空恢复官方直连与 3.2s 探测、连续 3 次失败自动熔断）。",
+            message: "填写您自建的 TMDB API 反向代理域名或根地址（自动补全 https:// 并剔除多余 /3 后缀；留空恢复内置智能双栈反代与 3.2s / 连续 3 次失败熔断保护）。",
             preferredStyle: .alert
         )
         alert.addTextField { field in
@@ -8610,20 +8679,12 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         if !current.isEmpty {
-            alert.addAction(UIAlertAction(title: "恢复官方直连", style: .destructive) { [weak self] _ in
+            alert.addAction(UIAlertAction(title: "恢复内置双栈反代", style: .destructive) { [weak self] _ in
                 guard let self = self else { return }
-                self.store.storage.setTmdbMirrors(
+                self.applyTmdbMirrorSelection(
                     apiMirror: "",
                     imageMirror: self.store.storage.tmdbImageMirror()
                 )
-                self.tmdbConnectivitySummary = "点击检测"
-                DohResolver.shared.clearCache()
-                TmdbNetworkCoordinator.shared.resetCircuitBreakers()
-                StylizedTitleLogoService.shared.clearAllCaches()
-                CinemaDepthTitleView.clearAllDecodedLogoCaches()
-                PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
-                NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
-                self.tableView.reloadSections(IndexSet(integer: 2), with: .none)
             })
         }
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
@@ -8632,22 +8693,14 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
             guard let normalized = self.validatedMirrorBaseUrl(raw, kind: .api) else {
                 self.showMessage(
                     title: "镜像地址格式无效",
-                    message: "请输入有效的反代域名或 http(s):// 地址，或留空恢复官方直连。"
+                    message: "请输入有效的反代域名或 http(s):// 地址，或留空恢复内置双栈反代。"
                 )
                 return
             }
-            self.store.storage.setTmdbMirrors(
+            self.applyTmdbMirrorSelection(
                 apiMirror: normalized,
                 imageMirror: self.store.storage.tmdbImageMirror()
             )
-            self.tmdbConnectivitySummary = "点击检测"
-            DohResolver.shared.clearCache()
-            TmdbNetworkCoordinator.shared.resetCircuitBreakers()
-            StylizedTitleLogoService.shared.clearAllCaches()
-            CinemaDepthTitleView.clearAllDecodedLogoCaches()
-            PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
-            NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
-            self.tableView.reloadSections(IndexSet(integer: 2), with: .none)
         })
         present(alert, animated: true)
     }
@@ -8656,7 +8709,7 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
         let current = store.storage.tmdbImageMirror()
         let alert = UIAlertController(
             title: "TMDB 图片镜像（可选）",
-            message: "填写您自建的 TMDB 图片反向代理域名或根地址（自动补全 https:// 并剔除多余 /t/p 后缀；留空恢复官方直连 w1280/w500）。",
+            message: "填写您自建的 TMDB 图片反向代理域名或根地址（自动补全 https:// 并剔除多余 /t/p 后缀；留空恢复内置智能双栈图床反代）。",
             preferredStyle: .alert
         )
         alert.addTextField { field in
@@ -8669,23 +8722,13 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         if !current.isEmpty {
-            alert.addAction(UIAlertAction(title: "恢复官方直连", style: .destructive) { [weak self] _ in
+            alert.addAction(UIAlertAction(title: "恢复内置双栈反代", style: .destructive) { [weak self] _ in
                 guard let self = self else { return }
-                self.store.storage.setTmdbMirrors(
+                self.applyTmdbMirrorSelection(
                     apiMirror: self.store.storage.tmdbApiMirror(),
-                    imageMirror: ""
+                    imageMirror: "",
+                    clearPosterCache: true
                 )
-                self.tmdbConnectivitySummary = "点击检测"
-                DohResolver.shared.clearCache()
-                TmdbNetworkCoordinator.shared.resetCircuitBreakers()
-                StylizedTitleLogoService.shared.clearAllCaches()
-                CinemaDepthTitleView.clearAllDecodedLogoCaches()
-                PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
-                PosterImageLoader.shared.clearAllCaches { [weak self] in
-                    self?.refreshCacheSize()
-                }
-                NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
-                self.tableView.reloadSections(IndexSet(integer: 2), with: .none)
             })
         }
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
@@ -8694,25 +8737,15 @@ public final class AppearanceSettingsViewController: MarcoBaseSettingsTableContr
             guard let normalized = self.validatedMirrorBaseUrl(raw, kind: .image) else {
                 self.showMessage(
                     title: "镜像地址格式无效",
-                    message: "请输入有效的反代域名或 http(s):// 地址，或留空恢复官方直连。"
+                    message: "请输入有效的反代域名或 http(s):// 地址，或留空恢复内置双栈反代。"
                 )
                 return
             }
-            self.store.storage.setTmdbMirrors(
+            self.applyTmdbMirrorSelection(
                 apiMirror: self.store.storage.tmdbApiMirror(),
-                imageMirror: normalized
+                imageMirror: normalized,
+                clearPosterCache: true
             )
-            self.tmdbConnectivitySummary = "点击检测"
-            DohResolver.shared.clearCache()
-            TmdbNetworkCoordinator.shared.resetCircuitBreakers()
-            StylizedTitleLogoService.shared.clearAllCaches()
-            CinemaDepthTitleView.clearAllDecodedLogoCaches()
-            PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
-            PosterImageLoader.shared.clearAllCaches { [weak self] in
-                self?.refreshCacheSize()
-            }
-            NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
-            self.tableView.reloadSections(IndexSet(integer: 2), with: .none)
         })
         present(alert, animated: true)
     }
@@ -9062,14 +9095,18 @@ public final class HeroRatingsSettingsViewController: MarcoBaseSettingsTableCont
 
         case 1:
             let hasKey = store.storage.hasTmdbApiKey
-            let hasMirror = !store.storage.tmdbApiMirror().isEmpty
+            let apiMirror = store.storage.tmdbApiMirror()
+            let hasMirror = !apiMirror.isEmpty
+            let isBuiltInEdge = TmdbNetworkCoordinator.isBuiltInOfficialEdgeApiMirror(apiMirror)
             let status: String = {
                 if isTestingTmdbConnectivity { return "检测中…" }
                 if !tmdbConnectivitySummary.isEmpty { return tmdbConnectivitySummary }
+                if hasKey && isBuiltInEdge { return "已配 Key · 内置加速边缘" }
                 if hasKey && hasMirror { return "已配 Key · 自建镜像" }
-                if hasKey { return "已配 Key" }
+                if hasKey { return "已配 Key · 内置双栈反代" }
+                if isBuiltInEdge { return "免 Key · 内置加速边缘" }
                 if hasMirror { return "免 Key · 自建镜像" }
-                return "免 Key 兜底"
+                return "免 Key · 内置双栈反代"
             }()
             let cell = makeIconValueCell(
                 title: "TMDB 线路（Key / 反代 / 测通）",
@@ -9078,7 +9115,7 @@ public final class HeroRatingsSettingsViewController: MarcoBaseSettingsTableCont
                 tint: UIColor(red: 0.01, green: 0.62, blue: 0.78, alpha: 1.0),
                 accessory: .disclosureIndicator
             )
-            cell.detailTextLabel?.textColor = statusColor(for: status, isConfigured: hasKey || hasMirror)
+            cell.detailTextLabel?.textColor = statusColor(for: status, isConfigured: true)
             cell.accessibilityIdentifier = "marco.settings.hero.tmdb_key"
             return cell
 
@@ -9227,18 +9264,67 @@ public final class HeroRatingsSettingsViewController: MarcoBaseSettingsTableCont
 
     private func presentTmdbRouteSheet(sourceView: UIView?) {
         let hasKey = store.storage.hasTmdbApiKey
-        let mirror = store.storage.tmdbApiMirror()
+        let apiMirror = store.storage.tmdbApiMirror()
+        let imgMirror = store.storage.tmdbImageMirror()
+        let apiDesc = TmdbNetworkCoordinator.builtInApiMirrorDisplayLabel(for: apiMirror)
+        let imgDesc = TmdbNetworkCoordinator.builtInImageMirrorDisplayLabel(for: imgMirror)
         let sheet = UIAlertController(
             title: "TMDB 线路配置",
-            message: "Key：\(hasKey ? "已配置" : "免 Key 兜底") · 反代：\(mirror.isEmpty ? "官方直连" : mirror)",
+            message: "Key：\(hasKey ? "已配置" : "免 Key 图库模式")\nAPI：\(apiDesc)\n图床：\(imgDesc)",
             preferredStyle: .actionSheet
         )
         anchorActionSheet(sheet, to: sourceView)
         sheet.addAction(UIAlertAction(title: hasKey ? "修改 / 清除 TMDB API Key" : "填写 TMDB API Key（官方免费）", style: .default) { [weak self] _ in
             self?.promptTmdbApiKey()
         })
-        sheet.addAction(UIAlertAction(title: mirror.isEmpty ? "配置 TMDB API 反代镜像" : "修改 / 恢复官方直连镜像", style: .default) { [weak self] _ in
+        for preset in TmdbNetworkCoordinator.builtInReverseProxyPresets {
+            let selected = apiMirror.lowercased() == preset.apiMirror.lowercased()
+                && imgMirror.lowercased() == preset.imageMirror.lowercased()
+            let prefix = selected ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: "\(prefix)\(preset.title)", style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                self.store.storage.setTmdbMirrors(
+                    apiMirror: preset.apiMirror,
+                    imageMirror: preset.imageMirror
+                )
+                self.tmdbConnectivitySummary = ""
+                DohResolver.shared.clearCache()
+                TmdbNetworkCoordinator.shared.resetCircuitBreakers()
+                TmdbNetworkCoordinator.clearTmdbFastMetadataCache()
+                StylizedTitleLogoService.shared.clearAllCaches()
+                NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
+                self.tableView.reloadData()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "自定义 TMDB API 反代域名…", style: .default) { [weak self] _ in
             self?.promptTmdbApiMirror()
+        })
+        sheet.addAction(UIAlertAction(title: "自定义 TMDB 图片反代域名…", style: .default) { [weak self] _ in
+            self?.promptRatingMirror(
+                title: "TMDB 自定义图片反代镜像",
+                placeholder: "https://tmdb-img.example",
+                current: imgMirror
+            ) { [weak self] raw in
+                guard let self = self else { return }
+                let normalized = TmdbNetworkCoordinator.normalizeImageMirrorBaseUrl(raw)
+                self.store.storage.setTmdbMirrors(
+                    apiMirror: self.store.storage.tmdbApiMirror(),
+                    imageMirror: normalized
+                )
+                self.tmdbConnectivitySummary = ""
+                DohResolver.shared.clearCache()
+                TmdbNetworkCoordinator.shared.resetCircuitBreakers()
+                StylizedTitleLogoService.shared.clearAllCaches()
+                NotificationCenter.default.post(name: .marcoStateDidChange, object: self.store)
+                self.tableView.reloadData()
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "一键复制 Cloudflare Worker 自建反代脚本", style: .default) { [weak self] _ in
+            UIPasteboard.general.string = TmdbNetworkCoordinator.cloudflareWorkerReverseProxyScript
+            self?.showMessage(
+                title: "已复制 Worker 反代脚本",
+                message: "脚本同时支持 /3/*（可在环境变量设置 TMDB_API_KEY 免 Key 注入）与 /t/p/* 图床缓存，部署至 Cloudflare Workers 后填入域名即可。"
+            )
         })
         sheet.addAction(UIAlertAction(title: "立即测试 TMDB 连通性", style: .default) { [weak self] _ in
             self?.runTmdbConnectivityTest()

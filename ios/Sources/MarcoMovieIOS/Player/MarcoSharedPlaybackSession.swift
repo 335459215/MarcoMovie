@@ -88,14 +88,35 @@ public final class MarcoSharedPlaybackSession {
 
     public var currentLineIndex: Int
     public var currentEpisodeIndex: Int
-    public var currentPositionMs: Int64 = 0
-    public var currentDurationMs: Int64 = 0
+    public var currentPositionMs: Int64 = 0 {
+        didSet {
+            if mpvPipCoordinator.delegate == nil,
+               activeEngineMode == .mpv,
+               abs(currentPositionMs - mpvPipCoordinator.currentSnapshot().positionMs) >= 1_000
+            {
+                syncFallbackMpvPipSnapshot()
+            }
+        }
+    }
+    public var currentDurationMs: Int64 = 0 {
+        didSet {
+            if currentDurationMs != oldValue,
+               mpvPipCoordinator.delegate == nil,
+               activeEngineMode == .mpv
+            {
+                syncFallbackMpvPipSnapshot()
+            }
+        }
+    }
     public var currentBufferedMs: Int64 = 0
     public var isPlaying: Bool = false {
         didSet {
             if isPlaying != oldValue {
                 if !isPlaying { viewing.interrupt() }
                 syncScreenAwakeState()
+                if mpvPipCoordinator.delegate == nil {
+                    syncFallbackMpvPipSnapshot()
+                }
             }
         }
     }
@@ -104,6 +125,9 @@ public final class MarcoSharedPlaybackSession {
             if isBuffering != oldValue {
                 if isBuffering { viewing.interrupt() }
                 syncScreenAwakeState()
+                if mpvPipCoordinator.delegate == nil {
+                    syncFallbackMpvPipSnapshot()
+                }
             }
         }
     }
@@ -419,6 +443,7 @@ public final class MarcoSharedPlaybackSession {
         avLayerView.isHidden = false
         avEngine.attach(to: avLayerView)
 
+        mpvPipCoordinator.fallbackDelegate = self
         mpvMetalView.onPiPFrameOutput = { [weak self] pixelBuffer, isSwPiP, isDv5, onReleaseSource in
             guard let self = self else {
                 onReleaseSource()
@@ -433,12 +458,10 @@ public final class MarcoSharedPlaybackSession {
         }
         mpvPipCoordinator.onSessionStateTransition = { [weak self] isActive, phase in
             guard let self = self, self.activeEngineMode == .mpv else { return }
-            if isActive || phase == "will_start" {
-                if UIApplication.shared.applicationState != .active {
-                    self.mpvMetalView.enterSoftwarePiPModeIfNeeded(
-                        allowGLContextAccess: UIApplication.shared.applicationState != .background
-                    )
-                }
+            if (isActive && phase != "will_stop") || phase == "will_start" {
+                self.mpvMetalView.enterSoftwarePiPModeIfNeeded(
+                    allowGLContextAccess: UIApplication.shared.applicationState != .background
+                )
             } else if phase == "stopped" || phase == "failed" {
                 if UIApplication.shared.applicationState == .background {
                     self.mpvMetalView.pauseForBackgroundPiPDismissal()
@@ -570,11 +593,28 @@ public final class MarcoSharedPlaybackSession {
         mpvMetalView.setVolume(muted ? 0.0 : 1.0)
     }
 
+    public func syncFallbackMpvPipSnapshot() {
+        guard activeEngineMode == .mpv else { return }
+        mpvPipCoordinator.updatePlaybackSnapshot(
+            isPlaying: isPlaying,
+            isBuffering: isBuffering,
+            isLive: currentContext.isLive,
+            positionMs: currentPositionMs,
+            durationMs: currentDurationMs,
+            rate: currentPlaybackRate,
+            videoSize: naturalVideoSize
+        )
+    }
+
     public func play() {
+        isPlaying = true
         if activeEngineMode == .avplayer {
             avEngine.play()
         } else {
             mpvMetalView.play()
+            if mpvPipCoordinator.delegate == nil {
+                syncFallbackMpvPipSnapshot()
+            }
         }
         reportEmbyProgress(positionMs: currentPositionMs, isPaused: false, eventName: "Unpause", force: true)
     }
@@ -586,6 +626,9 @@ public final class MarcoSharedPlaybackSession {
             avEngine.pause()
         } else {
             mpvMetalView.pause()
+            if mpvPipCoordinator.delegate == nil {
+                syncFallbackMpvPipSnapshot()
+            }
         }
         reportEmbyProgress(positionMs: currentPositionMs, isPaused: true, eventName: "Pause", force: true)
     }
@@ -665,6 +708,7 @@ public final class MarcoSharedPlaybackSession {
         avEngine.delegate = nil
         mpvMetalView.delegate = nil
         mpvPipCoordinator.delegate = nil
+        mpvPipCoordinator.fallbackDelegate = nil
         mpvPipCoordinator.onSessionStateTransition = nil
         mpvPipCoordinator.stopPictureInPicture()
         mpvPipCoordinator.resetForStop()
@@ -703,5 +747,65 @@ public final class MarcoSharedPlaybackSession {
         if Self.currentActiveSession === self {
             Self.currentActiveSession = nil
         }
+    }
+}
+
+extension MarcoSharedPlaybackSession: MarcoMpvPiPCoordinatorDelegate {
+    public func mpvPiPCoordinator(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        onStateChanged isActive: Bool,
+        isPossible: Bool,
+        phase: String,
+        error: String?
+    ) {
+        _ = coordinator
+        _ = isActive
+        _ = isPossible
+        _ = phase
+        _ = error
+    }
+
+    public func mpvPiPCoordinator(_ coordinator: MarcoMpvPiPCoordinator, didRequestSetPlaying playing: Bool) {
+        _ = coordinator
+        if playing {
+            play()
+        } else {
+            pause()
+        }
+        syncFallbackMpvPipSnapshot()
+    }
+
+    public func mpvPiPCoordinator(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        didRequestSkipBySeconds deltaSeconds: Double,
+        completion: @escaping () -> Void
+    ) {
+        _ = coordinator
+        guard !currentContext.isLive else {
+            completion()
+            return
+        }
+        let deltaMs = Int64((deltaSeconds * 1000.0).rounded())
+        let rawTarget = max(0, currentPositionMs + deltaMs)
+        let targetMs = currentDurationMs > 0 ? min(rawTarget, currentDurationMs) : rawTarget
+        currentPositionMs = targetMs
+        if activeEngineMode == .mpv {
+            mpvMetalView.seek(toMs: targetMs)
+        } else {
+            avEngine.seek(toMs: targetMs)
+        }
+        syncFallbackMpvPipSnapshot()
+        completion()
+    }
+
+    public func mpvPiPCoordinatorDidRequestRestoreUserInterface(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        completion: @escaping (Bool) -> Void
+    ) {
+        _ = coordinator
+        if activeEngineMode == .mpv {
+            mpvMetalView.restoreInlinePresentation()
+        }
+        completion(true)
     }
 }

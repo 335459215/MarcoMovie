@@ -286,6 +286,7 @@ public final class MarcoMpvMetalView: UIView {
     private var smoothedLiveDisplayHz: Double = 0.0
     #if canImport(MarcoNativeBridges)
     private weak var lockedPendingLeaseBridge: MMMpvNativeBridge?
+    private weak var lockedLatestLeaseBridge: MMMpvNativeBridge?
     #endif
     private var metalTextureFlushCounter: UInt32 = 0
     private var pendingDrawableRebuildAfterSmallBounds = false
@@ -897,8 +898,9 @@ public final class MarcoMpvMetalView: UIView {
                 guard let self = self else { return }
                 self.backgroundPiPGraceWorkItem?.cancel()
                 self.backgroundPiPGraceWorkItem = nil
-                // Control Center and Notification Center also resign active.
-                // Only an actual AVKit transition justifies freeing the GL context.
+                // Switch to pure-CPU software PiP before entering .background strictly when PiP
+                // is already active/starting so Control Center / Notification Center overlays do
+                // not tear down the inline OpenGL render context.
                 if self.shouldContinueInBackgroundForPiP?() == true {
                     self.enterSoftwarePiPModeIfNeeded(
                         allowGLContextAccess: UIApplication.shared.applicationState != .background
@@ -929,15 +931,14 @@ public final class MarcoMpvMetalView: UIView {
                     #endif
                     return
                 }
-                #if canImport(MarcoNativeBridges)
-                // Block EAGL access even when resign-active was skipped.
-                self.bridge?.setBackgroundSoftwarePiPMode(false, allowGLContextAccess: false)
-                #endif
                 if self.canAutoEnterBackgroundPiP?() == true && self.isPlaying {
                     // Allow a brief 0.30s window for AVKit's automatic inline PiP controller to transition
                     // into `willStartPictureInPicture` right after `didEnterBackground`; if the user has
                     // system auto-PiP disabled, cleanly pause playback & CPU SW rendering.
                     self.suspendPresentation(keepSoftwarePiP: true)
+                    #if canImport(MarcoNativeBridges)
+                    self.bridge?.setBackgroundSoftwarePiPMode(true, allowGLContextAccess: false)
+                    #endif
                     let work = DispatchWorkItem { [weak self] in
                         guard let self = self else { return }
                         self.backgroundPiPGraceWorkItem = nil
@@ -952,6 +953,10 @@ public final class MarcoMpvMetalView: UIView {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
                     return
                 }
+                #if canImport(MarcoNativeBridges)
+                // Block EAGL access even when resign-active was skipped.
+                self.bridge?.setBackgroundSoftwarePiPMode(false, allowGLContextAccess: false)
+                #endif
                 self.suspendPresentation()
                 self.pause()
             }
@@ -981,7 +986,9 @@ public final class MarcoMpvMetalView: UIView {
                 self.stateLock.unlock()
                 self.backgroundPiPGraceWorkItem?.cancel()
                 self.backgroundPiPGraceWorkItem = nil
-                self.restoreInlinePresentation()
+                if self.shouldContinueInBackgroundForPiP?() != true {
+                    self.restoreInlinePresentation()
+                }
                 if self.wantsPlayback {
                     self.resetProgressWindow()
                     self.configureAudioSessionForMpv()
@@ -1292,6 +1299,18 @@ public final class MarcoMpvMetalView: UIView {
     public func enterSoftwarePiPModeIfNeeded(allowGLContextAccess: Bool) {
         suspendPresentation(keepSoftwarePiP: true)
         #if canImport(MarcoNativeBridges)
+        var droppedLatest: CVPixelBuffer?
+        var droppedLatestBridge: MMMpvNativeBridge?
+        stateLock.lock()
+        droppedLatest = latestPixelBuffer
+        droppedLatestBridge = lockedLatestLeaseBridge
+        latestPixelBuffer = nil
+        lockedLatestLeaseBridge = nil
+        lockedDeferredInitialPixelBuffer = nil
+        stateLock.unlock()
+        if let droppedLatest {
+            droppedLatestBridge?.setPixelBuffer(droppedLatest, metalInUse: false)
+        }
         bridge?.setBackgroundSoftwarePiPMode(true, allowGLContextAccess: allowGLContextAccess)
         #endif
     }
@@ -1310,6 +1329,13 @@ public final class MarcoMpvMetalView: UIView {
     /// redraws are useful immediately but cannot prove the decoder is alive.
     func restoreInlinePresentation() {
         guard UIApplication.shared.applicationState == .active else { return }
+        #if canImport(MarcoNativeBridges)
+        let wasSwPiP = (bridge?.isBackgroundSoftwarePiPActive == true)
+        var droppedSwLatest: CVPixelBuffer?
+        var droppedSwBridge: MMMpvNativeBridge?
+        #else
+        let wasSwPiP = false
+        #endif
         stateLock.lock()
         guard !isDestroyed, !lockedIsAppInBackground else {
             stateLock.unlock()
@@ -1317,13 +1343,27 @@ public final class MarcoMpvMetalView: UIView {
         }
         let wasPaused = isMetalPaused
         isMetalPaused = false
-        if wasPaused && hasLoadedCurrentFile && hasRenderedFirstFrame && !audioOnly {
+        if wasSwPiP {
+            #if canImport(MarcoNativeBridges)
+            droppedSwLatest = latestPixelBuffer
+            droppedSwBridge = lockedLatestLeaseBridge
+            lockedLatestLeaseBridge = nil
+            #endif
+            latestPixelBuffer = nil
+        }
+        if (wasPaused || wasSwPiP) && hasLoadedCurrentFile && hasRenderedFirstFrame && !audioOnly {
             surfaceRecovery.arm()
         }
         stateLock.unlock()
         #if canImport(MarcoNativeBridges)
-        if wasPaused || bridge?.isBackgroundSoftwarePiPActive == true {
+        if let droppedSwLatest {
+            droppedSwBridge?.setPixelBuffer(droppedSwLatest, metalInUse: false)
+        }
+        if wasPaused || wasSwPiP {
             bridge?.setBackgroundSoftwarePiPMode(false, allowGLContextAccess: true)
+            if wasSwPiP {
+                _ = updateDolbyVisionColorPipelineState()
+            }
             bridge?.setRenderingPaused(false)
         }
         #endif
@@ -1366,6 +1406,17 @@ public final class MarcoMpvMetalView: UIView {
         }
     }
 
+    #if canImport(MarcoNativeBridges)
+    /// Increments the ring-slot lease for `latestPixelBuffer` while holding `stateLock`
+    /// (`_ringSlotMutex` is strictly a leaf lock), closing any unlock-to-enqueue race window.
+    private func retainLatestBufferUnderLock() -> (CVPixelBuffer, MMMpvNativeBridge?)? {
+        guard let buf = latestPixelBuffer else { return nil }
+        let owner = lockedLatestLeaseBridge
+        owner?.setPixelBuffer(buf, metalInUse: true)
+        return (buf, owner)
+    }
+    #endif
+
     // MARK: - Layout & Drawable Sizing
 
     public override var isHidden: Bool {
@@ -1401,10 +1452,29 @@ public final class MarcoMpvMetalView: UIView {
     /// libmpv render pass, and re-blits the latest non-tiny frame onto `CAMetalLayer`.
     public func requestRender() {
         var cachedBuffer: CVPixelBuffer?
+        #if canImport(MarcoNativeBridges)
+        var leasedBridge: MMMpvNativeBridge?
+        #endif
         stateLock.lock()
         let blocked = isMetalPaused || lockedIsAppInBackground || isDestroyed || lockedHoldInitialFrameUntilFileSync
-        cachedBuffer = latestPixelBuffer
+        if !blocked {
+            #if canImport(MarcoNativeBridges)
+            if let leased = retainLatestBufferUnderLock() {
+                cachedBuffer = leased.0
+                leasedBridge = leased.1
+            }
+            #else
+            cachedBuffer = latestPixelBuffer
+            #endif
+        }
         stateLock.unlock()
+        #if canImport(MarcoNativeBridges)
+        defer {
+            if let cachedBuffer {
+                leasedBridge?.setPixelBuffer(cachedBuffer, metalInUse: false)
+            }
+        }
+        #endif
         guard !blocked else { return }
         if Thread.isMainThread && UIApplication.shared.applicationState == .background {
             return
@@ -1420,7 +1490,7 @@ public final class MarcoMpvMetalView: UIView {
             let bufH = CVPixelBufferGetHeight(buffer)
             if bufW >= 64 && bufH >= 64 {
                 #if canImport(MarcoNativeBridges)
-                enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)
+                enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)
                 #else
                 enqueueRender(pixelBuffer: buffer)
                 #endif
@@ -1520,10 +1590,29 @@ public final class MarcoMpvMetalView: UIView {
         #endif
 
         var cachedBuffer: CVPixelBuffer?
+        #if canImport(MarcoNativeBridges)
+        var leasedBridge: MMMpvNativeBridge?
+        #endif
         stateLock.lock()
         let blocked = lockedHoldInitialFrameUntilFileSync
-        cachedBuffer = blocked ? nil : latestPixelBuffer
+        if !blocked {
+            #if canImport(MarcoNativeBridges)
+            if let leased = retainLatestBufferUnderLock() {
+                cachedBuffer = leased.0
+                leasedBridge = leased.1
+            }
+            #else
+            cachedBuffer = latestPixelBuffer
+            #endif
+        }
         stateLock.unlock()
+        #if canImport(MarcoNativeBridges)
+        defer {
+            if let cachedBuffer {
+                leasedBridge?.setPixelBuffer(cachedBuffer, metalInUse: false)
+            }
+        }
+        #endif
         if let buffer = cachedBuffer {
             let bufW = CGFloat(CVPixelBufferGetWidth(buffer))
             let bufH = CGFloat(CVPixelBufferGetHeight(buffer))
@@ -1535,7 +1624,7 @@ public final class MarcoMpvMetalView: UIView {
                 // an already-letterboxed frame is never double-letterboxed into 4-sided black bars.
                 if abs(bufAspect - dstAspect) <= 0.04 {
                     #if canImport(MarcoNativeBridges)
-                    enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)
+                    enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)
                     #else
                     enqueueRender(pixelBuffer: buffer)
                     #endif
@@ -1554,10 +1643,10 @@ public final class MarcoMpvMetalView: UIView {
     ) {
         #if canImport(MarcoNativeBridges)
         let incomingBridge = leaseBridge as? MMMpvNativeBridge
-        incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: true)
         var replacedBuffer: CVPixelBuffer?
         var replacedBridge: MMMpvNativeBridge?
-        var shouldReleaseIncoming = false
+        var replacedLatestBuffer: CVPixelBuffer?
+        var replacedLatestBridge: MMMpvNativeBridge?
         #endif
         var shouldScheduleDrain = false
 
@@ -1566,25 +1655,44 @@ public final class MarcoMpvMetalView: UIView {
         if let epoch = frameColorEpoch, epoch < lockedMinAcceptedColorEpoch {
             // Discard stale frame rendered by libmpv under an older color target configuration.
             stateLock.unlock()
-            #if canImport(MarcoNativeBridges)
-            incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: false)
-            #endif
             return
         }
         if lockedHoldInitialFrameUntilFileSync {
             if !isDestroyed {
                 lockedDeferredInitialPixelBuffer = pixelBuffer
+                #if canImport(MarcoNativeBridges)
+                if latestPixelBuffer !== pixelBuffer || lockedLatestLeaseBridge !== incomingBridge {
+                    replacedLatestBuffer = latestPixelBuffer
+                    replacedLatestBridge = lockedLatestLeaseBridge
+                    latestPixelBuffer = pixelBuffer
+                    lockedLatestLeaseBridge = incomingBridge
+                    incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: true)
+                }
+                #else
                 latestPixelBuffer = pixelBuffer
+                #endif
             }
             stateLock.unlock()
             #if canImport(MarcoNativeBridges)
-            incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: false)
+            if let oldLatest = replacedLatestBuffer {
+                replacedLatestBridge?.setPixelBuffer(oldLatest, metalInUse: false)
+            }
             #endif
             return
         }
         let loadToken = currentLoadToken
         if !isDestroyed {
+            #if canImport(MarcoNativeBridges)
+            if latestPixelBuffer !== pixelBuffer || lockedLatestLeaseBridge !== incomingBridge {
+                replacedLatestBuffer = latestPixelBuffer
+                replacedLatestBridge = lockedLatestLeaseBridge
+                latestPixelBuffer = pixelBuffer
+                lockedLatestLeaseBridge = incomingBridge
+                incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: true)
+            }
+            #else
             latestPixelBuffer = pixelBuffer
+            #endif
             if !paused {
                 // Coalesce pending frames: overwrite any older queued frame that hasn't started
                 // encoding yet so transient HUD/Glass compositor pressure or >displayHz video
@@ -1593,6 +1701,7 @@ public final class MarcoMpvMetalView: UIView {
                 replacedBuffer = lockedPendingMetalPixelBuffer
                 replacedBridge = lockedPendingLeaseBridge
                 lockedPendingLeaseBridge = incomingBridge
+                incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: true)
                 #endif
                 lockedPendingMetalPixelBuffer = pixelBuffer
                 lockedPendingMetalLoadToken = loadToken
@@ -1601,21 +1710,13 @@ public final class MarcoMpvMetalView: UIView {
                     lockedIsMetalDrainScheduled = true
                     shouldScheduleDrain = true
                 }
-            } else {
-                #if canImport(MarcoNativeBridges)
-                shouldReleaseIncoming = true
-                #endif
             }
-        } else {
-            #if canImport(MarcoNativeBridges)
-            shouldReleaseIncoming = true
-            #endif
         }
         stateLock.unlock()
 
         #if canImport(MarcoNativeBridges)
-        if shouldReleaseIncoming {
-            incomingBridge?.setPixelBuffer(pixelBuffer, metalInUse: false)
+        if let oldLatest = replacedLatestBuffer {
+            replacedLatestBridge?.setPixelBuffer(oldLatest, metalInUse: false)
         }
         if let replaced = replacedBuffer {
             replacedBridge?.setPixelBuffer(replaced, metalInUse: false)
@@ -2283,7 +2384,9 @@ public final class MarcoMpvMetalView: UIView {
         _ = surfaceRecovery.check(now: CACurrentMediaTime(), eligible: false)
         stateLock.unlock()
         progress = PlaybackProgress(now: CACurrentMediaTime())
-        publishBuffering(true)
+        if !outputReady || rawPausedForCache {
+            publishBuffering(true)
+        }
         armProgressWatchdog()
     }
 
@@ -2599,6 +2702,8 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         var droppedPending: CVPixelBuffer?
         var droppedPendingBridge: MMMpvNativeBridge?
+        var droppedLatest: CVPixelBuffer?
+        var droppedLatestBridge: MMMpvNativeBridge?
         #endif
         stateLock.lock()
         surfaceRecovery.cancel()
@@ -2611,6 +2716,9 @@ public final class MarcoMpvMetalView: UIView {
         droppedPending = lockedPendingMetalPixelBuffer
         droppedPendingBridge = lockedPendingLeaseBridge
         lockedPendingLeaseBridge = nil
+        droppedLatest = latestPixelBuffer
+        droppedLatestBridge = lockedLatestLeaseBridge
+        lockedLatestLeaseBridge = nil
         #endif
         lockedPendingMetalPixelBuffer = nil
         latestPixelBuffer = nil
@@ -2618,6 +2726,9 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         if let dropped = droppedPending {
             droppedPendingBridge?.setPixelBuffer(dropped, metalInUse: false)
+        }
+        if let droppedLatest {
+            droppedLatestBridge?.setPixelBuffer(droppedLatest, metalInUse: false)
         }
         #endif
         pendingSubtitleId = nil
@@ -2897,17 +3008,26 @@ public final class MarcoMpvMetalView: UIView {
 
     private func releaseInitialFrameHoldIfNeeded(forLoadToken loadToken: Int, preferFreshRender: Bool) {
         var deferredBuffer: CVPixelBuffer?
+        var leasedBridge: MMMpvNativeBridge?
         var didReleaseHold = false
         stateLock.lock()
         if !isDestroyed && currentLoadToken == loadToken && lockedHoldInitialFrameUntilFileSync {
             lockedHoldInitialFrameUntilFileSync = false
             didReleaseHold = true
-            if !preferFreshRender {
-                deferredBuffer = lockedDeferredInitialPixelBuffer
+            if !preferFreshRender, let buf = lockedDeferredInitialPixelBuffer {
+                let owner = lockedLatestLeaseBridge
+                owner?.setPixelBuffer(buf, metalInUse: true)
+                deferredBuffer = buf
+                leasedBridge = owner
             }
             lockedDeferredInitialPixelBuffer = nil
         }
         stateLock.unlock()
+        defer {
+            if let deferredBuffer {
+                leasedBridge?.setPixelBuffer(deferredBuffer, metalInUse: false)
+            }
+        }
         guard didReleaseHold else { return }
         if preferFreshRender {
             bridge?.renderIfNeeded()
@@ -2915,7 +3035,7 @@ public final class MarcoMpvMetalView: UIView {
                   CVPixelBufferGetWidth(buffer) >= 64,
                   CVPixelBufferGetHeight(buffer) >= 64
         {
-            enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)
+            enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)
         } else {
             bridge?.renderIfNeeded()
         }
@@ -3212,6 +3332,8 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         var droppedPending: CVPixelBuffer?
         var droppedPendingBridge: MMMpvNativeBridge?
+        var droppedLatest: CVPixelBuffer?
+        var droppedLatestBridge: MMMpvNativeBridge?
         #endif
         stateLock.lock()
         surfaceRecovery.cancel()
@@ -3223,6 +3345,9 @@ public final class MarcoMpvMetalView: UIView {
         droppedPending = lockedPendingMetalPixelBuffer
         droppedPendingBridge = lockedPendingLeaseBridge
         lockedPendingLeaseBridge = nil
+        droppedLatest = latestPixelBuffer
+        droppedLatestBridge = lockedLatestLeaseBridge
+        lockedLatestLeaseBridge = nil
         #endif
         lockedPendingMetalPixelBuffer = nil
         lockedMissedDisplayLinkTick = false
@@ -3231,6 +3356,9 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         if let dropped = droppedPending {
             droppedPendingBridge?.setPixelBuffer(dropped, metalInUse: false)
+        }
+        if let droppedLatest {
+            droppedLatestBridge?.setPixelBuffer(droppedLatest, metalInUse: false)
         }
         #endif
         syncPresentationDisplayLink()
@@ -3276,6 +3404,8 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         var droppedPending: CVPixelBuffer?
         var droppedPendingBridge: MMMpvNativeBridge?
+        var droppedLatest: CVPixelBuffer?
+        var droppedLatestBridge: MMMpvNativeBridge?
         #endif
         stateLock.lock()
         let already = isDestroyed
@@ -3290,6 +3420,9 @@ public final class MarcoMpvMetalView: UIView {
         droppedPending = lockedPendingMetalPixelBuffer
         droppedPendingBridge = lockedPendingLeaseBridge
         lockedPendingLeaseBridge = nil
+        droppedLatest = latestPixelBuffer
+        droppedLatestBridge = lockedLatestLeaseBridge
+        lockedLatestLeaseBridge = nil
         #endif
         lockedPendingMetalPixelBuffer = nil
         latestPixelBuffer = nil
@@ -3297,6 +3430,9 @@ public final class MarcoMpvMetalView: UIView {
         #if canImport(MarcoNativeBridges)
         if let dropped = droppedPending {
             droppedPendingBridge?.setPixelBuffer(dropped, metalInUse: false)
+        }
+        if let droppedLatest {
+            droppedLatestBridge?.setPixelBuffer(droppedLatest, metalInUse: false)
         }
         #endif
         invalidatePresentationDisplayLink()
@@ -3475,7 +3611,7 @@ public final class MarcoMpvMetalView: UIView {
         var didUpdateMpvColorProperties = false
         #if canImport(MarcoNativeBridges)
         let useDv5Shader = (decision.shaderMode == 1)
-        if let target = bridge {
+        if let target = bridge, !target.isBackgroundSoftwarePiPActive {
             if useDv5Shader {
                 let mpvColorChanged = !didOverrideMpvColorForDv5
                     || lastAppliedExplicitMpvTargetPrim != decision.mpvTargetPrim
@@ -3658,6 +3794,11 @@ public final class MarcoMpvMetalView: UIView {
         var cachedBuffer: CVPixelBuffer?
         var nextColorEpoch: UInt64?
         var isHoldingInitialFrame = false
+        #if canImport(MarcoNativeBridges)
+        var leasedBridge: MMMpvNativeBridge?
+        var droppedLatest: CVPixelBuffer?
+        var droppedLatestBridge: MMMpvNativeBridge?
+        #endif
         stateLock.lock()
         isHoldingInitialFrame = lockedHoldInitialFrameUntilFileSync
         if didUpdateMpvColorProperties {
@@ -3665,6 +3806,11 @@ public final class MarcoMpvMetalView: UIView {
             // libmpv target-prim/target-trc are NEVER re-blitted through the new shader mode.
             lockedMinAcceptedColorEpoch &+= 1
             nextColorEpoch = lockedMinAcceptedColorEpoch
+            #if canImport(MarcoNativeBridges)
+            droppedLatest = latestPixelBuffer
+            droppedLatestBridge = lockedLatestLeaseBridge
+            lockedLatestLeaseBridge = nil
+            #endif
             latestPixelBuffer = nil
             lockedDeferredInitialPixelBuffer = nil
         }
@@ -3673,12 +3819,29 @@ public final class MarcoMpvMetalView: UIView {
             lockedLayerTransferMode = layerTransferMode
             uniformsChanged = true
             if !didUpdateMpvColorProperties && !isHoldingInitialFrame {
+                #if canImport(MarcoNativeBridges)
+                if let leased = retainLatestBufferUnderLock() {
+                    cachedBuffer = leased.0
+                    leasedBridge = leased.1
+                }
+                #else
                 cachedBuffer = latestPixelBuffer
+                #endif
             }
         }
         stateLock.unlock()
+        #if canImport(MarcoNativeBridges)
+        defer {
+            if let cachedBuffer {
+                leasedBridge?.setPixelBuffer(cachedBuffer, metalInUse: false)
+            }
+        }
+        #endif
 
         #if canImport(MarcoNativeBridges)
+        if let droppedLatest {
+            droppedLatestBridge?.setPixelBuffer(droppedLatest, metalInUse: false)
+        }
         if didUpdateMpvColorProperties, let epoch = nextColorEpoch {
             bridge?.commitColorEpochAndRender(epoch)
         }
@@ -3704,7 +3867,7 @@ public final class MarcoMpvMetalView: UIView {
            CVPixelBufferGetHeight(buffer) >= 64
         {
             #if canImport(MarcoNativeBridges)
-            enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)
+            enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)
             #else
             enqueueRender(pixelBuffer: buffer)
             #endif
@@ -3719,22 +3882,39 @@ public final class MarcoMpvMetalView: UIView {
         let rawLive = Float(MarcoAvPlayerEngine.currentEdrHeadroom(for: screen))
         let liveHeadroom: Float = rawLive.isFinite ? max(1.0, min(rawLive, 4.0)) : 1.0
         var cachedBuffer: CVPixelBuffer?
+        #if canImport(MarcoNativeBridges)
+        var leasedBridge: MMMpvNativeBridge?
+        #endif
         stateLock.lock()
         let activeTransfer = lockedLayerTransferMode
         let holdingInitial = lockedHoldInitialFrameUntilFileSync
         if activeTransfer != 0 && abs(lockedColorUniforms.edrHeadroom - liveHeadroom) >= 0.03 {
             lockedColorUniforms.edrHeadroom = liveHeadroom
             if !holdingInitial {
+                #if canImport(MarcoNativeBridges)
+                if let leased = retainLatestBufferUnderLock() {
+                    cachedBuffer = leased.0
+                    leasedBridge = leased.1
+                }
+                #else
                 cachedBuffer = latestPixelBuffer
+                #endif
             }
         }
         stateLock.unlock()
+        #if canImport(MarcoNativeBridges)
+        defer {
+            if let cachedBuffer {
+                leasedBridge?.setPixelBuffer(cachedBuffer, metalInUse: false)
+            }
+        }
+        #endif
         if let buffer = cachedBuffer,
            CVPixelBufferGetWidth(buffer) >= 64,
            CVPixelBufferGetHeight(buffer) >= 64
         {
             #if canImport(MarcoNativeBridges)
-            enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)
+            enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)
             #else
             enqueueRender(pixelBuffer: buffer)
             #endif

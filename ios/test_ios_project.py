@@ -4640,7 +4640,7 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
         # 1. libmpv CJK subtitle stall elimination + 4-slot lease-tracked render ring + C++ event throttling
         mpv_mm_src = (IOS_DIR / "Sources" / "MarcoNativeBridges" / "MMMpvNativeBridge.mm").read_text(encoding="utf-8")
         for token in (
-            "static const int kMpvRingSlots = 4;",
+            "static const int kMpvRingSlots = 6;",
             "QOS_CLASS_USER_INTERACTIVE",
             '"sub-font-provider", "none"',
             '"embeddedfonts", "no"',
@@ -7468,7 +7468,7 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
         )
         for token in (
             'mpv_set_option_string(_mpv, "video-timing-offset", "0.025");',
-            "static const int kMpvRingSlots = 4;",
+            "static const int kMpvRingSlots = 6;",
             "glFlush();",
             "MPV_RENDER_PARAM_NEXT_FRAME_INFO",
             "mpv_render_context_get_info(",
@@ -7521,7 +7521,7 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
             "handleDisplayLinkTick(_ link: CADisplayLink)",
             "setPixelBuffer(pixelBuffer, metalInUse: true)",
             "setPixelBuffer(pixelBuffer, metalInUse: false)",
-            "enqueueRender(pixelBuffer: buffer, leaseBridge: bridge)",
+            "enqueueRender(pixelBuffer: buffer, leaseBridge: leasedBridge ?? bridge)",
             "updateFramePacing(",
         ):
             self.assertIn(token, metal_src, f"MarcoMpvMetalView.swift missing {token}")
@@ -7886,6 +7886,9 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
         library_src = (
             IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "LibraryViewController.swift"
         ).read_text(encoding="utf-8")
+        hub_views_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "LibraryHubGalleryAndCardsViews.swift"
+        ).read_text(encoding="utf-8")
         for token in (
             "public class FavoritesHistoryHubViewController",
             "public final class FavoritesCollectionViewController: FavoritesHistoryHubViewController",
@@ -7893,13 +7896,29 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
             "隐私模式不保留任何观看历史记录",
             "marco.library.hub_segmented_bar",
             "MineBentoDualCardCell",
-            "MineAiCuratorCardCell",
             "marco.mine.bento.library_hub",
-            "marco.mine.bento.ai_curator",
+            "marco.mine.row.viewingYear",
             "saveMountedMediaLibraryOrder(",
             "store.resolveSiteForWatchHistory(hist)",
         ):
             self.assertIn(token, library_src, f"LibraryViewController.swift missing {token}")
+        for removed_token in (
+            "MineAiCuratorCardCell",
+            "marco.mine.bento.ai_curator",
+            "marco.library.hub_ai_curate",
+        ):
+            self.assertNotIn(removed_token, library_src, f"LibraryViewController.swift still contains duplicate entry {removed_token}")
+        for token in (
+            "public enum LibraryCollectionLayoutMode",
+            "HubCoverFlowStageCell",
+            "HubCollectionHeaderView",
+            "HubFavoritePostcardCell",
+            "HubHistoryCinemaCardCell",
+            "HubDetailRowCell",
+            "HubPinchableCardStackCell",
+            "marco.library.hub_layout_switcher",
+        ):
+            self.assertIn(token, hub_views_src, f"LibraryHubGalleryAndCardsViews.swift missing {token}")
 
         storage_src = (
             IOS_DIR / "Sources" / "MarcoIOSCore" / "Storage" / "IOSStorageManager.swift"
@@ -7953,6 +7972,80 @@ class IOSWorkspaceAndPackagingTests(unittest.TestCase):
             IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "SeriesCalendarViewController.swift"
         ).read_text(encoding="utf-8")
         self.assertIn("SeriesNotificationBridge", calendar_src)
+
+        mpv_mm_src = (
+            IOS_DIR / "Sources" / "MarcoNativeBridges" / "MMMpvNativeBridge.mm"
+        ).read_text(encoding="utf-8")
+        for token in (
+            '"glBlitFramebuffer"',
+            "_renderContextHasPresentedFrame",
+            "current-tracks/video/id",
+            "videotoolbox-copy",
+        ):
+            self.assertIn(token, mpv_mm_src, f"MMMpvNativeBridge.mm missing pause/PiP fix token {token}")
+
+        mpv_metal_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Player" / "MarcoMpvMetalView.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("lockedLatestLeaseBridge", mpv_metal_src)
+
+        danmu_metal_src = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Player" / "DanmakuMetalLayerView.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            'CABasicAnimation(keyPath: "position.x")',
+            "stageLayer",
+            "topHudOcclusionInset",
+            "hasGpuScrollAnimationsForTesting",
+        ):
+            self.assertIn(token, danmu_metal_src, f"DanmakuMetalLayerView.swift missing GPU animation token {token}")
+
+        prepare_ios.main(["--light-simulator", "--min-ios", "15.0"])
+        pbx_path = IOS_DIR / "RunnerProject" / "MarcoMovieIOS.xcodeproj" / "project.pbxproj"
+        pbx = plistlib.loads(pbx_path.read_bytes())
+        referenced_paths = {
+            obj.get("path")
+            for obj in pbx["objects"].values()
+            if isinstance(obj, dict) and obj.get("isa") == "PBXFileReference"
+        }
+        hub_views_path = (
+            IOS_DIR / "Sources" / "MarcoMovieIOS" / "Features" / "Library" / "LibraryHubGalleryAndCardsViews.swift"
+        )
+        self.assertIn(
+            f"../{hub_views_path.relative_to(IOS_DIR).as_posix()}",
+            referenced_paths,
+            "LibraryHubGalleryAndCardsViews.swift must be registered in project.pbxproj",
+        )
+        danmu_runner_path = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Services" / "BuiltInDanmuScriptRunner.swift"
+        )
+        self.assertTrue(danmu_runner_path.is_file(), "BuiltInDanmuScriptRunner.swift must exist")
+        self.assertIn(
+            f"../{danmu_runner_path.relative_to(IOS_DIR).as_posix()}",
+            referenced_paths,
+            "BuiltInDanmuScriptRunner.swift must be registered in project.pbxproj",
+        )
+        danmu_runner_src = danmu_runner_path.read_text(encoding="utf-8")
+        for token in (
+            "public final class BuiltInDanmuScriptRunner",
+            "function searchTencent(",
+            "function searchIqiyi(",
+            "function searchMgtv(",
+            "function searchBilibili(",
+        ):
+            self.assertIn(token, danmu_runner_src)
+
+        tmdb_coord_src = (
+            IOS_DIR / "Sources" / "MarcoIOSCore" / "Network" / "TmdbNetworkCoordinator.swift"
+        ).read_text(encoding="utf-8")
+        for token in (
+            "public static let builtInReverseProxyPresets",
+            "public static let cloudflareWorkerReverseProxyScript",
+            "public static func synthesizeKeylessCinemetaImagesData(",
+            "private static func extractRedirectLocation(",
+            "public func resolveImageFilePathUrl(",
+        ):
+            self.assertIn(token, tmdb_coord_src, f"TmdbNetworkCoordinator.swift missing built-in proxy token {token}")
 
 
 if __name__ == "__main__":
