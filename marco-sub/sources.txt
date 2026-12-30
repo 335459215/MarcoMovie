@@ -1,0 +1,39 @@
+# Marco Movie 聚合订阅源清单
+# 一行一条；支持纯 URL、`分组,URL`、`名字=URL`
+# 脚本会抓取每个地址，只保留 type 0/1 的直连 CMS 站点（Marco Movie 无需 jar 就能播）
+# 改完提交，GitHub Actions 会自动重建 marco-direct.json
+
+## 一、公开的 TVBox / CatVod 多仓配置（只取其中直连 CMS 站点）
+多条,https://cdn.jsdelivr.net/gh/liu673cn/box@main/m.json
+多条,https://raw.liucn.cc/box/m.json
+多条,https://g.33445500.xyz/https://raw.githubusercontent.com/qist/tvbox/refs/heads/master/jsm.json
+多条,https://g.33445500.xyz/https://raw.githubusercontent.com/qist/tvbox/refs/heads/master/xiaosa/api.json
+多条,https://qist.wyfc.qzz.io/xiaosa/api.json
+多条,https://qist.wyfc.qzz.io/fty.json
+多条,http://xhztv.top/xhz
+多条,https://700sjro44343.vicp.fun/eggp/0211/tv.json
+多条,https://700sjro44343.vicp.fun/vip/vip/tv.json
+多条,http://home.jundie.top:81/top98.json
+多条,http://124.223.214.31:8/api.json
+多条,http://47.96.82.41:5188/api.json
+多条,https://tv.203511.xyz/0821.json
+多条,http://550.3vcn.work/wdjyys.json
+多条,https://9280.kstore.vip/newwex.json
+多条,https://6800.kstore.vip/fish.json
+多条,https://gh-proxy.com/https://raw.githubusercontent.com/xmbjm/svip/refs/heads/main/svip.json
+多条,https://cdn.jsdelivr.net/gh/335459215/MarcoMovie@main/marco-direct.json
+多条,https://gh-proxy.com/https://raw.githubusercontent.com/TVboxorg/TVbox/main/dist/tvbox.json
+
+## 二、直连 macCMS 接口（自测过，作为兜底单独加入）
+直连,https://api.ffzyapi.com/api.php/provide/vod
+直连,https://api.zuidapi.com/api.php/provide/vod
+直连,https://www.hongniuzy2.com/api.php/provide/vod
+直连,https://api.dyttcj.com/api.php/provide/vod
+直连,https://jyzyapi.com/provide/vod/
+直连,https://hhzyapi.com/api.php/provide/vod
+直连,https://xkykmovie.com/api/maccms
+直连,http://tyyszy.com/api.php/provide/vod
+直连,https://sdzyapi.com/api.php/provide/vod
+直连,https://api.apibdzy.com/api.php/provide/vod
+直连,https://www.huyaapi.com/api.php/provide/vod
+直连,https://www.mdzyapi.com/api.php/provide/vod
