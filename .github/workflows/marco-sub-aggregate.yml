@@ -1,0 +1,45 @@
+name: Aggregate subscription sources
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    paths:
+      - 'marco-sub/sources.txt'
+      - 'marco-sub/scripts/aggregate_sources.py'
+      - '.github/workflows/marco-sub-aggregate.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  aggregate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build marco-direct.json
+        run: |
+          python3 marco-sub/scripts/aggregate_sources.py \
+            --sources marco-sub/sources.txt \
+            --out marco-direct.json \
+            --check \
+            --report marco-sub/report.md
+
+      - name: Commit if changed
+        run: |
+          git config user.name "marco-sub-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add marco-direct.json marco-sub/report.md
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "chore: refresh aggregated subscription config"
+            git push
+          fi
