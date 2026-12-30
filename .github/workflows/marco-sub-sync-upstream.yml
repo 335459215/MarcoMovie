@@ -1,0 +1,40 @@
+name: Sync upstream main
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 2 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: marco-sub-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        run: |
+          git config user.name "marco-sub-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Pilipala9919/MarcoMovie.git
+          git fetch upstream main --depth=50 || exit 0
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "already up to date"
+            exit 0
+          fi
+          if git merge --no-edit -X theirs upstream/main; then
+            git push origin HEAD:main && echo "merged upstream"
+          else
+            echo "conflict with upstream; leaving fork as-is"
+            git merge --abort
+            exit 0
+          fi

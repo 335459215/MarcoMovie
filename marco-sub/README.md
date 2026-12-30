@@ -1,23 +1,31 @@
 # marco-sub — 聚合订阅源（仅本 fork 使用）
 
 这个目录只存在于你的 fork (`335459215/MarcoMovie`) 里，用来把多个公开 TVBox / CatVod
-配置汇聚成 **一份** Marco Movie 可直接导入的配置。
+配置汇聚成 **一份** Marco Movie 可直接导入的配置，并且每天自动跟着上游源更新。
 
 - 聚合结果：仓库根目录 [`marco-direct.json`](../marco-direct.json)
 - 源清单：[`sources.txt`](sources.txt)
 - 聚合脚本：[`scripts/aggregate_sources.py`](scripts/aggregate_sources.py)
 - 最近一次报告：[`report.md`](report.md)
 
-## 导入方式
-
-Marco Movie 首页粘贴下面任一链接（或复制 JSON 文本后「一键读取剪贴板导入」）：
+## 唯一导入链接（记住这一个就行）
 
 ```
-https://cdn.jsdelivr.net/gh/335459215/MarcoMovie@main/marco-direct.json
-https://gh-proxy.com/https://raw.githubusercontent.com/335459215/MarcoMovie/main/marco-direct.json
+https://335459215.github.io/MarcoMovie/marco-direct.json
 ```
 
-`@main` 链接在 GitHub Actions 重建后约 1–2 分钟生效（jsDelivr 有缓存，想立刻拿到新版用 commit sha 链接）。
+Marco Movie 首页粘贴这条链接（或复制 JSON 文本后「一键读取剪贴板导入」）即可。
+
+为什么用这条：
+
+- **GitHub Pages 直接托管仓库文件**，不走 jsDelivr 缓存，也不经过任何代理；
+- **每次 Actions 重建后自动生效**（Pages 随 `main` 分支的提交重新发布，约 1–2 分钟）；
+- 少一个中间商，链接长期稳定，也不会被 CDN 旧缓存糊住。
+
+> 备用入口（同样跟随 `main` 最新构建，任选其一）：
+> - `https://cdn.jsdelivr.net/gh/335459215/MarcoMovie@main/marco-direct.json`（jsDelivr `@main` 有最长 12h 缓存，刚重建完可能还是旧版）
+> - `https://gh-proxy.com/https://raw.githubusercontent.com/335459215/MarcoMovie/main/marco-direct.json`
+> - `https://fastly.jsdelivr.net/gh/335459215/MarcoMovie@main/marco-direct.json`
 
 ## 怎么工作
 
@@ -50,6 +58,8 @@ python3 marco-sub/scripts/aggregate_sources.py \
 - 改 `sources.txt` 或脚本推送后也会触发；
 - 结果有变化才 commit（`chore: refresh aggregated subscription config`）；
 - 也可以在 Actions 页面手动点 **Run workflow**。
+- 另有同步上游：`.github/workflows/marco-sub-sync-upstream.yml` 每天把 `Pilipala9919:main`
+  合并进本 fork（不改 `marco-sub/` 和 `marco-direct.json`，冲突时跳过本次并留记录）。
 
 ## 往 sources.txt 加源
 
