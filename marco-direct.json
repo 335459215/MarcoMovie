@@ -8,7 +8,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "zuid",
@@ -18,7 +18,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "hongniu",
@@ -28,7 +28,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "dytt",
@@ -38,7 +38,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "jyzy",
@@ -48,7 +48,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "hhzy",
@@ -58,7 +58,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "xkyk",
@@ -68,7 +68,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "tyys",
@@ -78,7 +78,7 @@
       "searchable": 0,
       "quickSearch": 0,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
     },
     {
       "key": "sdzy",
@@ -88,7 +88,37 @@
       "searchable": 0,
       "quickSearch": 0,
       "changeable": 1,
-      "group": "自建直连"
+      "group": "直连CMS"
+    },
+    {
+      "key": "bdzy",
+      "name": "百度资源",
+      "type": 1,
+      "api": "https://api.apibdzy.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "直连CMS"
+    },
+    {
+      "key": "hyzy",
+      "name": "虎牙资源",
+      "type": 1,
+      "api": "https://www.huyaapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "直连CMS"
+    },
+    {
+      "key": "mdzy",
+      "name": "魔都资源",
+      "type": 1,
+      "api": "https://www.mdzyapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "直连CMS"
     }
   ],
   "parses": [],
