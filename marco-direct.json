@@ -1,10 +1,40 @@
 {
   "sites": [
     {
+      "key": "k_1b22de011e3c",
+      "name": "🐉┃索尼┃高清",
+      "type": 1,
+      "api": "https://suoniapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
       "key": "k_53403101f935",
       "name": "🕹️淘片┃采集",
       "type": 1,
       "api": "https://taopianapi.com/cjapi/mc/vod/json.html",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_16b961006a24",
+      "name": "🥗┃非凡┃资源",
+      "type": 1,
+      "api": "http://ffzy1.tv/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_192d32286c1d",
+      "name": "🥑┃量子┃资源",
+      "type": 1,
+      "api": "https://lzizy1.com/api.php/provide/vod",
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
@@ -25,6 +55,16 @@
       "name": "🦊火狐采集",
       "type": 1,
       "api": "https://hhzyapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_6413f4cc8321",
+      "name": "🌪️暴风影音",
+      "type": 1,
+      "api": "https://app.bfzyapi.com/api.php/provide/vod",
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
@@ -101,10 +141,30 @@
       "group": "多条"
     },
     {
+      "key": "k_e31446c01cc1",
+      "name": "影视 • 极速[直连]",
+      "type": 1,
+      "api": "https://jszyapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
       "key": "k_be3371bce7d1",
       "name": "影视 • 建安",
       "type": 1,
       "api": "http://154.219.117.232:9981/jacloudapi.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_0ae2deab9f19",
+      "name": "影视 • 率率[直连]",
+      "type": 1,
+      "api": "https://suonizy.com/api.php/provide/vod",
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
@@ -181,10 +241,30 @@
       "group": "多条"
     },
     {
+      "key": "k_8dd4444762a0",
+      "name": "🦔暴風┃采集",
+      "type": 1,
+      "api": "https://bfzyapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
       "key": "k_ddffc51118df",
       "name": "🔰金鹰┃影视",
       "type": 1,
       "api": "https://jyzyapi.com/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_95ef507c3a50",
+      "name": "🍎高清┃2K",
+      "type": 1,
+      "api": "https://api.1080zyku.com/inc/apijson.php",
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
@@ -211,6 +291,36 @@
       "group": "多条"
     },
     {
+      "key": "k_0a0186a2389b",
+      "name": "🆕非凡┃资源",
+      "type": 1,
+      "api": "http://cj.ffzyapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_be2ede9c41ce",
+      "name": "🔃量子┃资源",
+      "type": 1,
+      "api": "http://cj.lziapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_c4572cc1cdd2",
+      "name": "🎊索尼┃资源",
+      "type": 1,
+      "api": "https://suoniapi.com/api.php/provide/vod/from/snm3u8",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
       "key": "k_8a4c5173bbc9",
       "name": "iQIYI｜采集",
       "type": 1,
@@ -231,12 +341,42 @@
       "group": "多条"
     },
     {
+      "key": "k_59ca4a4d05f8",
+      "name": "量子｜采集",
+      "type": 1,
+      "api": "https://cj.lziapi.com/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
       "key": "k_2af76aff1d31",
       "name": "牛牛｜采集",
       "type": 1,
       "api": "https://api.niuniuzy.me/api.php/provide/vod",
       "searchable": 0,
       "quickSearch": 0,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_9f1afacb748b",
+      "name": "快车｜采集",
+      "type": 1,
+      "api": "https://caiji.kuaichezy.org/api.php/provide/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "changeable": 1,
+      "group": "多条"
+    },
+    {
+      "key": "k_840175ff4e17",
+      "name": "如意｜采集",
+      "type": 1,
+      "api": "https://cj.rycjapi.com/api.php/provide/vod/at/json",
+      "searchable": 1,
+      "quickSearch": 1,
       "changeable": 1,
       "group": "多条"
     },
