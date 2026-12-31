@@ -1,4 +1,4 @@
-# 聚合报告 2026-12-30 05:49 UTC
+# 聚合报告 2026-12-31 11:04 UTC
 
 - 来源条目: 31
 - 直连站点（去重后）: 48
@@ -51,5 +51,5 @@
 | 非凡资源 | `https://api.ffzyapi.com/api.php/provide/vod` | 多条 | 1 |
 | 🐓┃爱坤┃资源 | `https://ikunzyapi.com/api.php/provide/vod` | 多条 | 1 |
 | 🎥┃光速┃资源 | `https://api.guangsuapi.com/api.php/provide/vod` | 多条 | 1 |
-| www.huyaapi.com | `https://www.huyaapi.com/api.php/provide/vod` | 直连 | 1 |
-| www.mdzyapi.com | `https://www.mdzyapi.com/api.php/provide/vod` | 直连 | 1 |
+| www.huyaapi.com | `https://www.huyaapi.com/api.php/provide/vod` | 多条 | 1 |
+| www.mdzyapi.com | `https://www.mdzyapi.com/api.php/provide/vod` | 多条 | 1 |

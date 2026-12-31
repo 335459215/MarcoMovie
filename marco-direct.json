@@ -468,7 +468,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "直连"
+      "group": "多条"
     },
     {
       "key": "k_6a2267f9b286",
@@ -478,7 +478,7 @@
       "searchable": 1,
       "quickSearch": 1,
       "changeable": 1,
-      "group": "直连"
+      "group": "多条"
     }
   ],
   "parses": [],
