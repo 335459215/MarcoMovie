@@ -71,16 +71,6 @@
       "group": "多条"
     },
     {
-      "key": "k_38e1805f4044",
-      "name": "🎏百度┃采集",
-      "type": 1,
-      "api": "https://api.apibdzy.com/api.php/provide/vod",
-      "searchable": 1,
-      "quickSearch": 1,
-      "changeable": 1,
-      "group": "多条"
-    },
-    {
       "key": "k_da6c88e804b1",
       "name": "影视 • 电影天堂",
       "type": 1,
