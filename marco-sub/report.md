@@ -1,7 +1,7 @@
-# 聚合报告 2027-01-01 11:13 UTC
+# 聚合报告 2027-01-02 10:30 UTC
 
 - 来源条目: 31
-- 直连站点（去重后）: 47
+- 直连站点（去重后）: 48
 
 | 站点 | 接口 | 分组 | 可搜索 |
 |---|---|---|---|
@@ -12,6 +12,7 @@
 | 🐯虎牙采集 | `https://www.huyaapi.com/api.php/provide/vod/from/hym3u8` | 多条 | 1 |
 | 🦊火狐采集 | `https://hhzyapi.com/api.php/provide/vod` | 多条 | 1 |
 | 🌪️暴风影音 | `https://app.bfzyapi.com/api.php/provide/vod` | 多条 | 1 |
+| 🎏百度┃采集 | `https://api.apibdzy.com/api.php/provide/vod` | 多条 | 1 |
 | 影视 • 电影天堂 | `https://api.dyttcj.com/api.php/provide/vod` | 多条 | 1 |
 | 影视 • 星光4K[直连] | `https://xkykmovie.com/api/maccms` | 多条 | 1 |
 | 影视 • 天涯 | `http://tyyszy.com/api.php/provide/vod` | 多条 | 1 |
